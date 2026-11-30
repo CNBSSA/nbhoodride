@@ -275,10 +275,15 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
           ))}
         </ul>
       )}
-      <PhotoPicker photos={photos} setPhotos={setPhotos}><span data-testid={isEdit ? `button-edit-fleet-photos-${car!.id}` : "button-fleet-photos"}>Add photos of the car (at least {MIN_PHOTOS}) ({photos.length} added)</span></PhotoPicker>
+      {/* Add and edit render distinct testids as string literals so the shipped-button register (shipped-buttons.mjs) sees both; a ternary inside data-testid is invisible to it and reads as a removal. */}
+      <PhotoPicker photos={photos} setPhotos={setPhotos}>{isEdit
+        ? <span data-testid={`button-edit-fleet-photos-${car!.id}`}>Add photos of the car (at least {MIN_PHOTOS}) ({photos.length} added)</span>
+        : <span data-testid="button-fleet-photos">Add photos of the car (at least {MIN_PHOTOS}) ({photos.length} added)</span>}</PhotoPicker>
       <div className="flex gap-2">
         {isEdit && <Button type="button" variant="outline" className="flex-1" onClick={onDone} data-testid={`button-cancel-edit-fleet-car-${car!.id}`}>Cancel</Button>}
-        <Button className={isEdit ? "flex-1" : "w-full"} disabled={save.isPending} onClick={() => save.mutate()} data-testid={isEdit ? `button-save-edit-fleet-car-${car!.id}` : "button-save-fleet-car"}>{save.isPending ? "Saving…" : isEdit ? "Save changes" : "Save car (hidden until listed)"}</Button>
+        {isEdit
+          ? <Button className="flex-1" disabled={save.isPending} onClick={() => save.mutate()} data-testid={`button-save-edit-fleet-car-${car!.id}`}>{save.isPending ? "Saving…" : "Save changes"}</Button>
+          : <Button className="w-full" disabled={save.isPending} onClick={() => save.mutate()} data-testid="button-save-fleet-car">{save.isPending ? "Saving…" : "Save car (hidden until listed)"}</Button>}
       </div>
     </div>
   );
