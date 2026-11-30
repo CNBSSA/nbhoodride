@@ -161,6 +161,19 @@ export async function deleteFleetCar(carId: string): Promise<{ deleted: true }> 
       409,
     );
   }
+  // A fleet car with a driver assignment carries a mirrored vehicles row and
+  // driver_rent_charges, and driver_car_assignments has a FK to this row — so
+  // the delete is refused while any assignment exists (Tony's Gate-2 ruling,
+  // WO #11152): take the car back from the driver first. Delete is only for a
+  // car added by mistake — no bookings and no assignments.
+  const [arow] = await db.select({ n: count() }).from(driverCarAssignments).where(eq(driverCarAssignments.carId, carId));
+  const a = Number(arow?.n ?? 0);
+  if (a > 0) {
+    throw new RentalError(
+      `This car has ${a} driver assignment${a === 1 ? "" : "s"} on record and cannot be deleted. Take the car back from the driver first.`,
+      409,
+    );
+  }
   await db.delete(rentalCars).where(eq(rentalCars.id, carId));
   return { deleted: true };
 }
