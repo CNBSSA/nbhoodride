@@ -1,7 +1,7 @@
 import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "./harness.mjs";
 
 /**
- * Work #11346 — fictitious complete-car end-to-end proof (Keith Gate 1 cure).
+ * Work #11346 — fictitious complete-car end-to-end proof (Keith Gate 1 cure 2).
  *
  * Company-fleet rental cars skip safety-inspection as a listing/sweep blocker;
  * private rental cars keep mandatory checked inspection and are not blocked by
@@ -15,22 +15,37 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "
  * rental_renters — blank number and missing photo each refuse 400 exactly;
  * then number + photo + dates succeed. Never the harness rider (seeded licence).
  *
+ * Cure 2 (Gate 1 NOT A PASS): dedicated fictitious driver so request/assign/
+ * handover run unconditionally; planted active assignment proves real take-back;
+ * return settlement pinned to the cent ($45 / $205 / $0) with exact returned+failed;
+ * warnings asserted per plate (fleet registration present, fleet inspection absent,
+ * private inspection present); overlapping request exact 409; lapsed hard document
+ * refused at confirm and at collect; uncleared record stops hand-over. No
+ * conditional pass, no `||` that can hide a refusal.
+ *
+ * Callers / embedders covered (impact map):
+ *   shared/rental.ts — qualificationProblems, expiryWarnings, settleReturn, quoteRental
+ *   server/rental/cars.ts — createFleetCar, updateCar, listAllCars, listAvailableCars, getListedCar, publicCar, holdingBookings
+ *   server/rental/owners.ts — create/list/update private, owner confirm/collect
+ *   server/rental/bookings.ts — requestRental, confirmRental, collectRental, returnRental, settleRental, quoteFor
+ *   server/rental/renters.ts — saveRenterFacts (blank/missing), driving-record admin clear
+ *   server/rental/drivers.ts — offeredCars, requestFleetCar, assign, handover, takeBackFleetCar, decline
+ *   server/rental/sweep.ts — hide + warnings:true opsAlert
+ *   client RentPage / RentalPanel doors only via rentalEnabled config (layout/button = CI)
+ * External fleet-account rules: unit-tested in shared/fleet.test.ts — not re-exercised here.
+ *
  * Bites on the unfixed base (fleet missing inspection cannot list; old private
  * with valid inspection is age-blocked) and passes after the cure.
- *
- * Callers covered: cars create/update/listAll/listAvailable/getListed (via
- * quote+book), owners list/create/update, bookings confirm/collect (admin +
- * private owner door), drivers offered/request/assign/handover/take-back,
- * sweep hide + warnings:true. External fleet-account rules: unit-tested in
- * shared/fleet.test.ts (fleetCarProblems unchanged) — not re-exercised here.
  */
 export async function run({ base, db, server }) {
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const seededRenter = new Session(base); await seededRenter.login(FIXTURES.rider.email);
   const owner = new Session(base); await owner.csrf();
   const firstRenter = new Session(base); await firstRenter.csrf();
+  const fleetDriver = new Session(base); await fleetDriver.csrf();
   const email = `e2e-wo11346-owner-${Date.now()}@example.com`;
   const renterEmail = `e2e-wo11346-renter-${Date.now()}@example.com`;
+  const driverEmail = `e2e-wo11346-drv-${Date.now()}@example.com`;
   const ids = [];
   const carIds = [];
   const upload = async (session, pdf = false) => {
@@ -144,12 +159,8 @@ export async function run({ base, db, server }) {
       vin: "1G1YY22P545100001", dailyPrice: 40, deposit: 150, photos: ownerPhotos, ...papers,
       inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup,
     });
-    if (pre1990.status === 200) {
-      carIds.push(pre1990.json.id);
-      check("14. private pre-1990 year accepted at input (not back-door age block)", pre1990.json?.year === 1988);
-    } else {
-      check("14. private pre-1990 year accepted at input (not back-door age block)", false, JSON.stringify(pre1990.json));
-    }
+    if (pre1990.status === 200) carIds.push(pre1990.json.id);
+    check("14. private pre-1990 year accepted at input (not back-door age block)", pre1990.status === 200 && pre1990.json?.year === 1988, JSON.stringify(pre1990.json));
 
     section("3. Guest public list + signed-in listAvailable; private data stays private");
     const from = inDays(4), to = inDays(5);
@@ -184,7 +195,7 @@ export async function run({ base, db, server }) {
     check("first-time fictitious renter has no stored licence/photo row", !renterRow);
 
     const guestBook = await guest.req("POST", "/api/rent/bookings", { carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "W046RNT1" });
-    check("unsigned booking is refused", guestBook.status === 401 || guestBook.status === 403, `${guestBook.status}`);
+    check("unsigned booking is refused with exact 401", guestBook.status === 401, `${guestBook.status} ${guestBook.json?.message ?? ""}`);
 
     const quote = await firstRenter.req("POST", "/api/rent/quote", { carId: fleetId, startsAt: from, endsAt: to });
     // 1 day at $49.50; deposit $250.00 — deposit rules unchanged (DEPOSIT_MIN/MAX/DEFAULT)
@@ -212,111 +223,205 @@ export async function run({ base, db, server }) {
     check("valid fictitious licence number+photo+dates accepted; server price; paymentStatus none", booked.status === 200 && booked.json?.status === "requested" && booked.json?.rentalTotal === "49.50" && booked.json?.deposit === "250.00" && booked.json?.paymentStatus === "none" && booked.json?.licenceNumber === "W046RNT1", JSON.stringify(booked.json?.message ?? { t: booked.json?.rentalTotal, d: booked.json?.deposit, p: booked.json?.paymentStatus, n: booked.json?.licenceNumber }));
     const bookingId = booked.json?.id;
 
-    section("5. Confirm / collect / overlap; inspection alone does not stop fleet");
+    section("5. Confirm / overlap 409 / uncleared / lapsed confirm+collect / settlement to the cent");
     await admin.req("POST", `/api/admin/rental/renters/${freshUser.id}/record`, { result: "cleared" });
     const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/confirm`);
     check("fleet without inspection can be confirmed", confirmed.status === 200 && confirmed.json?.status === "confirmed", JSON.stringify(confirmed.json?.message ?? confirmed.json?.status));
 
-    // Availability/overlap: confirmed car disappears for those dates; open for later
     const gone = await guest.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
     check("confirmed fleet is not offered for overlapping dates (listAvailable overlap)", !(gone.json ?? []).some((c) => c.id === fleetId));
     const later = await guest.req("GET", `/api/rent/cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(21))}`);
     check("same fleet is offered for non-overlapping dates", (later.json ?? []).some((c) => c.id === fleetId));
 
-    const handPhotos = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
-    const collect = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/collect`, { odometer: 10000, photos: handPhotos });
-    check("collect hits Stripe boundary without charging (402 or recorded failure)", collect.status === 402 || (collect.status === 200 && collect.json?.paymentStatus !== "charged"), `${collect.status} ${collect.json?.message ?? collect.json?.paymentStatus}`);
-    const { rows: [payRow] } = await db.query("SELECT payment_status, charge_intent_id FROM rental_bookings WHERE id=$1", [bookingId]);
-    check("no successful charge intent recorded for this harness booking", payRow.payment_status !== "charged" && !payRow.charge_intent_id, JSON.stringify(payRow));
+    // Overlapping request against a holding booking — exact 409 (not list-only).
+    const overlapLic = await upload(seededRenter);
+    const overlapAsk = await seededRenter.req("POST", "/api/rent/bookings", {
+      carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "M123456789", licenceImageUrl: overlapLic,
+    });
+    check("overlapping booking request refused with exact 409", overlapAsk.status === 409 && /already booked/i.test(overlapAsk.json?.message ?? ""), `${overlapAsk.status} ${overlapAsk.json?.message}`);
 
-    // Return/settlement stand-in (Stripe unreachable — same pattern as journey 30)
+    const handPhotos = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
+
+    // Uncleared driving record stops hand-over (collect), not merely confirm.
+    await db.query("UPDATE rental_renters SET record_status='pending', record_checked_at=NULL, record_note=NULL WHERE user_id=$1", [freshUser.id]);
+    const unclearedHand = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/collect`, { odometer: 10000, photos: handPhotos });
+    check("uncleared driving record stops hand-over with exact 409", unclearedHand.status === 409 && /not currently cleared/i.test(unclearedHand.json?.message ?? ""), `${unclearedHand.status} ${unclearedHand.json?.message}`);
+    await admin.req("POST", `/api/admin/rental/renters/${freshUser.id}/record`, { result: "cleared" });
+
+    // Lapsed hard document refused at collect (car already confirmed).
+    await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute' WHERE id=$1", [fleetId]);
+    const lapseAtCollect = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/collect`, { odometer: 10000, photos: handPhotos });
+    check("lapsed fleet registration refused at collect with exact 409", lapseAtCollect.status === 409 && /Registration/i.test(lapseAtCollect.json?.message ?? ""), `${lapseAtCollect.status} ${lapseAtCollect.json?.message}`);
+    await db.query("UPDATE rental_cars SET registration_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
+
+    const collect = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/collect`, { odometer: 10000, photos: handPhotos });
+    check("collect hits Stripe boundary with exact 402 and does not hand over", collect.status === 402 && /could not be charged/i.test(collect.json?.message ?? ""), `${collect.status} ${collect.json?.message ?? collect.json?.paymentStatus}`);
+    const { rows: [payRow] } = await db.query("SELECT payment_status, charge_intent_id, status FROM rental_bookings WHERE id=$1", [bookingId]);
+    check("no successful charge intent; booking stays confirmed", payRow.status === "confirmed" && payRow.payment_status !== "charged" && !payRow.charge_intent_id, JSON.stringify(payRow));
+
+    // Return/settlement stand-in (Stripe unreachable — same pattern as journey 30).
+    // 150 miles on 150 allowed → 0 extra; 150 min late → 3 hours × $15 = $45;
+    // deposit $250 → fromDeposit $45, released $205, beyond $0.
     await db.query(`UPDATE rental_bookings SET status='collected', collected_at=NOW() - interval '50 hours', collect_odometer=10000, collect_photos=$2::jsonb,
       charge_intent_id='pi_e2e_wo11346', deposit_intent_id='pi_e2e_wo11346_dep', payment_status='charged', payment_error=NULL,
       starts_at=NOW() - interval '50 hours', ends_at=NOW() - interval '150 minutes' WHERE id=$1`, [bookingId, JSON.stringify(handPhotos)]);
     const returned = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/return`, {
       odometer: 10150, photos: handPhotos, damageAmount: 0,
     });
-    // 150 miles on 150 allowed → no extra miles; late hours priced; settlement may fail on unreachable Stripe
-    check("return/completion recorded (settlement may fail without live Stripe)", returned.status === 200 && ["returned", "closed"].includes(returned.json?.status), JSON.stringify({ s: returned.status, st: returned.json?.status, ps: returned.json?.paymentStatus, e: returned.json?.paymentError, set: returned.json?.settlement }));
-    if (returned.json?.paymentStatus === "failed") {
-      const settle = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/settle`);
-      check("settle retry answers without inventing a charge", settle.status === 200 && settle.json?.paymentStatus !== "charged", JSON.stringify({ ps: settle.json?.paymentStatus }));
-    }
+    const s = returned.json?.settlement ?? {};
+    check("return settlement to the cent: 0 extra miles, 3 late × $15 = $45, fromDeposit $45, released $205, beyond $0",
+      returned.status === 200
+      && s.extraMiles === 0 && s.extraMilesCharge === 0
+      && s.lateHours === 3 && s.lateCharge === 45
+      && s.extrasTotal === 45 && s.fromDeposit === 45
+      && s.depositReleased === 205 && s.beyondDeposit === 0,
+      JSON.stringify(s));
+    check("return exact status returned + paymentStatus failed (Stripe unreachable)",
+      returned.json?.status === "returned" && returned.json?.paymentStatus === "failed" && /Settlement failed/i.test(returned.json?.paymentError ?? ""),
+      JSON.stringify({ st: returned.json?.status, ps: returned.json?.paymentStatus, e: returned.json?.paymentError }));
+    check("ops paged for settlement failure", await logShows(/Rental settlement FAILED/));
+    const settle = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/settle`);
+    check("settle retry stays returned + failed, invents no charge",
+      settle.status === 200 && settle.json?.status === "returned" && settle.json?.paymentStatus === "failed",
+      JSON.stringify({ s: settle.status, st: settle.json?.status, ps: settle.json?.paymentStatus }));
 
-    await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [fleetId]);
+    // Lapsed hard document refused at confirm (fresh requested booking).
     const from2 = inDays(10), to2 = inDays(11);
     const licence2 = await upload(firstRenter);
-    const askLapsed = await firstRenter.req("POST", "/api/rent/bookings", {
+    const askConfirm = await firstRenter.req("POST", "/api/rent/bookings", {
       carId: fleetId, startsAt: from2, endsAt: to2, licenceNumber: "W046RNT1", licenceImageUrl: licence2,
     });
-    check("lapsed fleet registration refuses booking/getListed path", askLapsed.status === 404 || askLapsed.status === 409 || askLapsed.status === 400, `${askLapsed.status} ${askLapsed.json?.message}`);
+    check("fresh fleet booking taken while documents current", askConfirm.status === 200 && askConfirm.json?.status === "requested", `${askConfirm.status} ${askConfirm.json?.message}`);
+    const confirmBid = askConfirm.json?.id;
+    await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [fleetId]);
+    const confirmLapsed = await admin.req("POST", `/api/admin/rental/bookings/${confirmBid}/confirm`);
+    check("lapsed fleet registration refused at confirm with exact 409", confirmLapsed.status === 409 && /Registration/i.test(confirmLapsed.json?.message ?? ""), `${confirmLapsed.status} ${confirmLapsed.json?.message}`);
+    await db.query("UPDATE rental_cars SET registration_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
+    await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: inAYear, status: "listed" });
+    const confirmOk = await admin.req("POST", `/api/admin/rental/bookings/${confirmBid}/confirm`);
+    check("restored fleet confirms after lapsed-registration refusal", confirmOk.status === 200 && confirmOk.json?.status === "confirmed", `${confirmOk.status} ${confirmOk.json?.message}`);
+    await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute' WHERE id=$1", [fleetId]);
+    const collectLapsedAgain = await admin.req("POST", `/api/admin/rental/bookings/${confirmBid}/collect`, { odometer: 12000, photos: handPhotos });
+    check("lapsed fleet registration refused at collect on second booking with exact 409", collectLapsedAgain.status === 409 && /Registration/i.test(collectLapsedAgain.json?.message ?? ""), `${collectLapsedAgain.status} ${collectLapsedAgain.json?.message}`);
+    await db.query("UPDATE rental_cars SET registration_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
+    await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: inAYear, status: "listed" });
+    const declinedSecond = await admin.req("POST", `/api/admin/rental/bookings/${confirmBid}/decline`, { reason: "WO11346 cleanup after lapsed-doc proof" });
+    check("decline clears the second fleet booking after lapsed-doc collect refuse", declinedSecond.status === 200 && declinedSecond.json?.status === "declined", `${declinedSecond.status} ${declinedSecond.json?.message}`);
+
+    // getListed / booking door still refuses a lapsed fleet (exact 404 from getListedCar).
+    await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [fleetId]);
+    const askLapsed = await firstRenter.req("POST", "/api/rent/bookings", {
+      carId: fleetId, startsAt: inDays(14), endsAt: inDays(15), licenceNumber: "W046RNT1", licenceImageUrl: licence2,
+    });
+    check("lapsed fleet registration refuses booking/getListed with exact 404", askLapsed.status === 404 && /not available/i.test(askLapsed.json?.message ?? ""), `${askLapsed.status} ${askLapsed.json?.message}`);
     await db.query("UPDATE rental_cars SET registration_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
     await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: inAYear, status: "listed" });
 
-    await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [privateId]);
-    const askPriv = await firstRenter.req("POST", "/api/rent/bookings", {
-      carId: privateId, startsAt: from2, endsAt: to2, licenceNumber: "W046RNT1", licenceImageUrl: licence2,
-    });
-    check("private lapsed inspection refuses public booking", askPriv.status === 404 || askPriv.status === 409 || askPriv.status === 400, `${askPriv.status} ${askPriv.json?.message}`);
-    await db.query("UPDATE rental_cars SET inspection_expires = $2, status='listed', review_status='approved' WHERE id=$1", [privateId, inAYear]);
-    await owner.req("PATCH", `/api/rent/my-cars/${privateId}`, { status: "listed" });
-
-    section("5b. Private booking / owner confirm / collect path");
+    section("5b. Private booking / owner confirm / collect; lapsed inspection at confirm+collect");
     const privFrom = inDays(12), privTo = inDays(13);
     const privBook = await firstRenter.req("POST", "/api/rent/bookings", {
       carId: privateId, startsAt: privFrom, endsAt: privTo, licenceNumber: "W046RNT1", licenceImageUrl: licence2, rentalTotal: 1,
     });
     check("private car books at server price to the cent ($55.00 / deposit $200.00)", privBook.status === 200 && privBook.json?.rentalTotal === "55.00" && privBook.json?.deposit === "200.00" && privBook.json?.paymentStatus === "none", JSON.stringify(privBook.json?.message ?? { t: privBook.json?.rentalTotal, d: privBook.json?.deposit }));
     const privBid = privBook.json?.id;
+
+    await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [privateId]);
+    const privConfirmLapsed = await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/confirm`);
+    check("private lapsed inspection refused at owner confirm with exact 409", privConfirmLapsed.status === 409 && /inspection/i.test(privConfirmLapsed.json?.message ?? ""), `${privConfirmLapsed.status} ${privConfirmLapsed.json?.message}`);
+    await db.query("UPDATE rental_cars SET inspection_expires = $2, status='listed', review_status='approved' WHERE id=$1", [privateId, inAYear]);
+    await owner.req("PATCH", `/api/rent/my-cars/${privateId}`, { status: "listed" });
+
     const ownerConfirm = await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/confirm`);
     check("private owner confirm path works without inspection invent", ownerConfirm.status === 200 && ownerConfirm.json?.status === "confirmed", JSON.stringify(ownerConfirm.json?.message ?? ownerConfirm.json?.status));
-    const ownerHand = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
-    const ownerCollect = await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/collect`, { odometer: 50000, photos: ownerHand });
-    check("private collect hits Stripe boundary without charging", ownerCollect.status === 402 || (ownerCollect.status === 200 && ownerCollect.json?.paymentStatus !== "charged"), `${ownerCollect.status} ${ownerCollect.json?.message ?? ownerCollect.json?.paymentStatus}`);
-    await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/cancel`).catch(() => {});
-    await db.query("UPDATE rental_bookings SET status='cancelled', cancelled_at=NOW() WHERE id=$1 AND status IN ('requested','confirmed','collected')", [privBid]).catch(() => {});
 
-    section("6. Driver offer / request / assign / handover / take-back (fleet without inspection)");
-    const driver = new Session(base); await driver.login(FIXTURES.driver.email);
-    const driverOffer = await driver.req("GET", `/api/driver/fleet-cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(34))}`);
-    check("fleet without inspection is offered to drivers when listed with weekly rent", (driverOffer.json?.cars ?? []).some((c) => c.id === fleetId), JSON.stringify((driverOffer.json?.cars ?? []).map((c) => c.id)));
+    await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute' WHERE id=$1", [privateId]);
+    const ownerHand = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
+    const privCollectLapsed = await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/collect`, { odometer: 50000, photos: ownerHand });
+    check("private lapsed inspection refused at owner collect with exact 409", privCollectLapsed.status === 409 && /inspection/i.test(privCollectLapsed.json?.message ?? ""), `${privCollectLapsed.status} ${privCollectLapsed.json?.message}`);
+    await db.query("UPDATE rental_cars SET inspection_expires = $2, status='listed', review_status='approved' WHERE id=$1", [privateId, inAYear]);
+    await owner.req("PATCH", `/api/rent/my-cars/${privateId}`, { status: "listed" });
+
+    const ownerCollect = await owner.req("POST", `/api/rent/my-cars/bookings/${privBid}/collect`, { odometer: 50000, photos: ownerHand });
+    check("private collect hits Stripe boundary with exact 402", ownerCollect.status === 402 && /could not be charged/i.test(ownerCollect.json?.message ?? ""), `${ownerCollect.status} ${ownerCollect.json?.message ?? ownerCollect.json?.paymentStatus}`);
+    // Owner decline is requests-only; desk decline of a confirmed rental (code review 2026-10-06).
+    const privCancel = await admin.req("POST", `/api/admin/rental/bookings/${privBid}/decline`, { reason: "WO11346 private cleanup" });
+    check("admin decline clears confirmed private booking after failed collect", privCancel.status === 200 && privCancel.json?.status === "declined", `${privCancel.status} ${privCancel.json?.message}`);
+
+    // getListed still refuses private with lapsed inspection (exact 404).
+    await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [privateId]);
+    const askPriv = await firstRenter.req("POST", "/api/rent/bookings", {
+      carId: privateId, startsAt: inDays(16), endsAt: inDays(17), licenceNumber: "W046RNT1", licenceImageUrl: licence2,
+    });
+    check("private lapsed inspection refuses public booking/getListed with exact 404", askPriv.status === 404 && /not available/i.test(askPriv.json?.message ?? ""), `${askPriv.status} ${askPriv.json?.message}`);
+    await db.query("UPDATE rental_cars SET inspection_expires = $2, status='listed', review_status='approved' WHERE id=$1", [privateId, inAYear]);
+    await owner.req("PATCH", `/api/rent/my-cars/${privateId}`, { status: "listed" });
+
+    section("6. Dedicated fictitious driver: request/assign/handover unconditional + real active take-back");
+    await fleetDriver.req("POST", "/api/auth/signup", {
+      email: driverEmail, password: "Str0ng!Pass123", firstName: "Dee", lastName: "Fleetdrv",
+      phone: "2405551148", termsAccepted: true, privacyAccepted: true, wantsToDrive: true,
+    });
+    const { rows: [drvUser] } = await db.query("SELECT id FROM users WHERE email=$1", [driverEmail]);
+    ids.push(drvUser.id);
+    await admin.req("POST", `/api/admin/users/${drvUser.id}/approve`, {});
+    await fleetDriver.login(driverEmail, "Str0ng!Pass123");
+    await db.query("UPDATE users SET stripe_customer_id='cus_e2e_wo11346_d', stripe_payment_method_id='pm_e2e_wo11346_d' WHERE id=$1", [drvUser.id]);
+    const drvLicence = await upload(fleetDriver);
+    const licenceSave = await fleetDriver.req("PUT", "/api/driver/profile", { licenseImageUrl: drvLicence, licenseNumber: "W046DRV1" });
+    check("dedicated fictitious driver saved licence photo", licenceSave.status === 200, `${licenceSave.status} ${licenceSave.json?.message}`);
+
+    const driverOffer = await fleetDriver.req("GET", `/api/driver/fleet-cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(34))}`);
+    check("fleet without inspection is offered to dedicated driver when listed with weekly rent", (driverOffer.json?.cars ?? []).some((c) => c.id === fleetId), JSON.stringify((driverOffer.json?.cars ?? []).map((c) => c.id)));
     check("private car is never a driver car", !(driverOffer.json?.cars ?? []).some((c) => c.id === privateId));
 
     await db.query("UPDATE rental_cars SET insurance_expires = NOW() - interval '1 minute' WHERE id=$1", [fleetId]);
-    const offerLapsed = await driver.req("GET", `/api/driver/fleet-cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(34))}`);
+    const offerLapsed = await fleetDriver.req("GET", `/api/driver/fleet-cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(34))}`);
     check("fleet with lapsed insurance is not offered to drivers", !(offerLapsed.json?.cars ?? []).some((c) => c.id === fleetId));
     await db.query("UPDATE rental_cars SET insurance_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
     await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { insuranceExpires: inAYear, status: "listed" });
 
-    // Driver request → assign → handover (Stripe fail) → take-back of assigned
-    await db.query("UPDATE users SET stripe_customer_id='cus_e2e_wo11346_d', stripe_payment_method_id='pm_e2e_wo11346_d' WHERE id=$1", [FIXTURES.driver.id]);
-    const drvAsk = await driver.req("POST", "/api/driver/fleet-car/request", { carId: fleetId, startsAt: inDays(25), weeks: 1, weeklyRent: 1 });
-    // Fixture driver may already hold an open request from another journey; accept 200 or 409 with words
-    if (drvAsk.status === 200) {
-      check("driver request for fleet without inspection taken; nothing charged", drvAsk.json?.status === "requested" && drvAsk.json?.weeklyRent === "200.00" && drvAsk.json?.paymentStatus === "none", JSON.stringify(drvAsk.json));
-      const aId = drvAsk.json?.id;
-      const assigned = await admin.req("POST", `/api/admin/rental/assignments/${aId}/assign`);
-      check("admin assigns fleet without inspection to driver", assigned.status === 200 && assigned.json?.status === "assigned", JSON.stringify(assigned.json?.message ?? assigned.json?.status));
-      const handPhotos2 = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
-      const hand = await admin.req("POST", `/api/admin/rental/assignments/${aId}/handover`, { odometer: 20000, photos: handPhotos2 });
-      check("driver handover hits Stripe boundary without giving the car", hand.status === 402 || (hand.status === 200 && hand.json?.status === "assigned"), `${hand.status} ${hand.json?.message ?? hand.json?.status}`);
-      // takeback is only for active (handed-over) cars; assigned ones are declined.
-      const tookActive = await admin.req("POST", `/api/admin/rental/assignments/${aId}/takeback`, { odometer: 20000, photos: handPhotos2 });
-      check("takeback of assigned (not active) names the gate (409)", tookActive.status === 409 && /only a car a driver has/i.test(tookActive.json?.message ?? ""), `${tookActive.status} ${tookActive.json?.message}`);
-      const declined = await admin.req("POST", `/api/admin/rental/assignments/${aId}/decline`, { reason: "WO11346 cleanup after Stripe hand-over refuse" });
-      check("decline clears the assigned fleet request after failed hand-over", declined.status === 200 || declined.status === 409, `${declined.status} ${declined.json?.message}`);
-      await db.query("UPDATE driver_car_assignments SET status='cancelled', cancelled_at=NOW() WHERE id=$1 AND status IN ('requested','assigned')", [aId]).catch(() => {});
-    } else {
-      check("driver request path exercised (open request already held — 409 is the shipped gate)", drvAsk.status === 409, `${drvAsk.status} ${drvAsk.json?.message}`);
-    }
+    const drvAsk = await fleetDriver.req("POST", "/api/driver/fleet-car/request", { carId: fleetId, startsAt: inDays(25), weeks: 1, weeklyRent: 1 });
+    check("dedicated driver request for fleet without inspection taken; nothing charged",
+      drvAsk.status === 200 && drvAsk.json?.status === "requested" && drvAsk.json?.weeklyRent === "200.00" && drvAsk.json?.paymentStatus === "none",
+      JSON.stringify(drvAsk.json?.message ?? drvAsk.json));
+    const aId = drvAsk.json?.id;
+    const assigned = await admin.req("POST", `/api/admin/rental/assignments/${aId}/assign`);
+    check("admin assigns fleet without inspection to dedicated driver", assigned.status === 200 && assigned.json?.status === "assigned", JSON.stringify(assigned.json?.message ?? assigned.json?.status));
+    const handPhotos2 = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
+    const hand = await admin.req("POST", `/api/admin/rental/assignments/${aId}/handover`, { odometer: 20000, photos: handPhotos2 });
+    check("driver handover hits Stripe boundary with exact 402 and does not give the car",
+      hand.status === 402 && /first week's rent could not be charged/i.test(hand.json?.message ?? ""),
+      `${hand.status} ${hand.json?.message ?? hand.json?.status}`);
+    const { rows: [afterHand] } = await db.query("SELECT status, vehicle_id FROM driver_car_assignments WHERE id=$1", [aId]);
+    check("after failed hand-over assignment stays assigned with no vehicle", afterHand.status === "assigned" && !afterHand.vehicle_id, JSON.stringify(afterHand));
 
-    section("7. Sweep hide + expired-fleet-inspection leave-listed + warnings:true");
+    const tookAssigned = await admin.req("POST", `/api/admin/rental/assignments/${aId}/takeback`, { odometer: 20000, photos: handPhotos2 });
+    check("takeback of assigned (not active) names the gate with exact 409", tookAssigned.status === 409 && /only a car a driver has/i.test(tookAssigned.json?.message ?? ""), `${tookAssigned.status} ${tookAssigned.json?.message}`);
+
+    // Plant active stand-in (Stripe unreachable) — same pattern as journey 31 — then real take-back.
+    const { rows: [prof] } = await db.query("SELECT id FROM driver_profiles WHERE user_id=$1", [drvUser.id]);
+    const { rows: [veh] } = await db.query(
+      `INSERT INTO vehicles (driver_profile_id, make, model, year, color, license_plate, vehicle_type, rental_car_id)
+       VALUES ($1,'TESTFleet','Cursor',$2,'Silver','WO46F01','standard',$3) RETURNING id`,
+      [prof.id, new Date().getUTCFullYear() - 2, fleetId],
+    );
+    await db.query(
+      `UPDATE driver_car_assignments SET status='active', vehicle_id=$2, collected_at=NOW(), collect_odometer=20000,
+       paid_through=NOW() + interval '7 days', payment_status='paid', payment_error=NULL WHERE id=$1`,
+      [aId, veh.id],
+    );
+    await db.query(`UPDATE driver_rent_charges SET status='paid', stripe_payment_intent_id='pi_e2e_wo11346_w1' WHERE assignment_id=$1`, [aId]).catch(() => {});
+    const tookActive = await admin.req("POST", `/api/admin/rental/assignments/${aId}/takeback`, { odometer: 20100, photos: handPhotos2 });
+    check("real active take-back ends the assignment", tookActive.status === 200 && tookActive.json?.status === "ended", JSON.stringify(tookActive.json?.message ?? tookActive.json?.status));
+    const { rows: [vehGone] } = await db.query("SELECT count(*)::int AS n FROM vehicles WHERE id=$1", [veh.id]);
+    check("active take-back removes the driver's vehicle copy", vehGone.n === 0, JSON.stringify(vehGone));
+
+    section("7. Sweep hide + expired-fleet-inspection leave-listed + per-car warnings:true");
     await db.query("UPDATE rental_cars SET inspection_expires = NULL, status = 'listed' WHERE id=$1", [fleetId]);
-    const sweep1 = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
+    await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
     const { rows: [fleetAfter] } = await db.query("SELECT status, hidden_reason, inspection_expires FROM rental_cars WHERE id=$1", [fleetId]);
     check("sweep leaves fleet listed when only inspection is missing", fleetAfter.status === "listed" && fleetAfter.inspection_expires == null, JSON.stringify(fleetAfter));
 
-    // Expired (not merely missing) fleet inspection must also leave it listed
     await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status = 'listed' WHERE id=$1", [fleetId]);
     const sweepExpired = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
     const { rows: [fleetExp] } = await db.query("SELECT status, hidden_reason, inspection_expires FROM rental_cars WHERE id=$1", [fleetId]);
@@ -332,22 +437,41 @@ export async function run({ base, db, server }) {
     await db.query("UPDATE rental_cars SET inspection_expires = $2, status = 'listed', review_status = 'approved' WHERE id=$1", [privateId, inAYear]);
     const sweep3 = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
     const { rows: [privOk] } = await db.query("SELECT status FROM rental_cars WHERE id=$1", [privateId]);
-    check("sweep keeps old private with valid inspection listed", privOk.status === "listed", JSON.stringify(privOk));
+    check("sweep keeps old private with valid inspection listed", sweep3.status === 200 && privOk.status === "listed", JSON.stringify(privOk));
 
     await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status = 'listed' WHERE id=$1", [privateId]);
     const sweep4 = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
     const { rows: [privHid] } = await db.query("SELECT status, hidden_reason FROM rental_cars WHERE id=$1", [privateId]);
     check("sweep hides private for lapsed inspection", sweep4.status === 200 && privHid.status === "hidden" && /inspection/i.test(privHid.hidden_reason ?? ""), JSON.stringify(privHid));
 
-    // warnings:true — plant registration on a warning day for the fleet; inspection must NOT warn for fleet
+    // warnings:true — per plate: fleet registration warns, fleet inspection must NOT; private inspection warns.
     const warnAt = new Date(Date.now() + 30 * 86400_000);
-    await db.query("UPDATE rental_cars SET registration_expires = $2, insurance_expires = $3, inspection_expires = $2, status = 'listed' WHERE id=$1",
-      [fleetId, warnAt.toISOString(), inAYear]);
+    const farAway = new Date(Date.now() + 120 * 86400_000);
+    await db.query(
+      "UPDATE rental_cars SET registration_expires = $2, insurance_expires = $3, inspection_expires = $2, status = 'listed' WHERE id=$1",
+      [fleetId, warnAt.toISOString(), farAway.toISOString()],
+    );
+    await db.query(
+      "UPDATE rental_cars SET registration_expires = $3, insurance_expires = $3, inspection_expires = $2, status = 'listed', review_status = 'approved' WHERE id=$1",
+      [privateId, warnAt.toISOString(), farAway.toISOString()],
+    );
+    const logBeforeWarn = serverLog(server);
     const warnSweep = await admin.req("POST", "/api/admin/analytics/rental-sweep", { warnings: true });
-    check("warnings:true sweep runs and reports warned count", warnSweep.status === 200 && typeof warnSweep.json?.warned === "number", JSON.stringify(warnSweep.json));
-    check("fleet warning pages registration (not inspection) when both sit on a warning day", await logShows(/Rental car document expiring[\s\S]*registration/), "see server log for document name");
-    // Restore private for cleanup list
-    await db.query("UPDATE rental_cars SET inspection_expires = $2, status = 'hidden', review_status = 'approved' WHERE id=$1", [privateId, inAYear]);
+    check("warnings:true sweep runs and reports warned count", warnSweep.status === 200 && typeof warnSweep.json?.warned === "number" && warnSweep.json.warned >= 2, JSON.stringify(warnSweep.json));
+    const warnAdded = async () => {
+      for (let i = 0; i < 25; i++) {
+        const added = serverLog(server).slice(logBeforeWarn.length);
+        if (/Rental car document expiring/.test(added)) return added;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return serverLog(server).slice(logBeforeWarn.length);
+    };
+    const warnSlice = await warnAdded();
+    check("fleet plate WO46F01 warns for registration (opsAlert one-line)", /WO46F01[^\n]*Document: registration/.test(warnSlice), warnSlice.slice(0, 400));
+    check("fleet plate WO46F01 does NOT warn for safety inspection", !/WO46F01[^\n]*Document: safety inspection/.test(warnSlice), warnSlice.slice(0, 400));
+    check("private plate WO46P01 warns for safety inspection", /WO46P01[^\n]*Document: safety inspection/.test(warnSlice), warnSlice.slice(0, 400));
+    await db.query("UPDATE rental_cars SET inspection_expires = $2, registration_expires = $3, insurance_expires = $3, status = 'hidden', review_status = 'approved' WHERE id=$1", [privateId, inAYear, inAYear]);
+    await db.query("UPDATE rental_cars SET inspection_expires = NULL, registration_expires = $2, insurance_expires = $2, status = 'listed' WHERE id=$1", [fleetId, inAYear]);
 
     section("8. Refusals and neighbours: spoofed ownership, no fake inspection write");
     const spoof = await admin.req("POST", "/api/admin/rental/cars", {
@@ -379,19 +503,19 @@ export async function run({ base, db, server }) {
 
     section("9. Layout/button proof limit (named)");
     // Journey harness has no Playwright. Layout (/rent guest+signed-in) and every-button
-    // (button-rent-*) live in npm run test:layout / test:buttons. Closest here: guest list
-    // 200 above and payment config exposes the door.
+    // (button-rent-*) live in npm run test:layout / test:buttons via Journey Tests workflow.
     const cfg = await firstRenter.req("GET", "/api/payment/config");
     check("rentalEnabled exposed so Rent a car / admin Car rental buttons stay shown", cfg.json?.rentalEnabled === true, JSON.stringify(cfg.json?.rentalEnabled));
   } finally {
+    await db.query("DELETE FROM driver_rent_charges WHERE assignment_id IN (SELECT id FROM driver_car_assignments WHERE car_id = ANY($1::varchar[]) OR driver_user_id = ANY($2::varchar[]))", [carIds.filter(Boolean), ids]).catch(() => {});
+    await db.query("DELETE FROM driver_car_assignments WHERE car_id = ANY($1::varchar[]) OR driver_user_id = ANY($2::varchar[])", [carIds.filter(Boolean), ids]).catch(() => {});
+    await db.query("DELETE FROM vehicles WHERE rental_car_id = ANY($1::varchar[])", [carIds.filter(Boolean)]).catch(() => {});
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[]) OR renter_id = ANY($2::varchar[])", [carIds.filter(Boolean), ids]).catch(() => {});
-    await db.query("DELETE FROM driver_car_assignments WHERE car_id = ANY($1::varchar[])", [carIds.filter(Boolean)]).catch(() => {});
-    await db.query("DELETE FROM driver_rent_charges WHERE assignment_id IN (SELECT id FROM driver_car_assignments WHERE car_id = ANY($1::varchar[]))", [carIds.filter(Boolean)]).catch(() => {});
     await db.query("DELETE FROM rental_renters WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM rental_cars WHERE id = ANY($1::varchar[])", [carIds.filter(Boolean)]).catch(() => {});
     await db.query("DELETE FROM rental_owner_profiles WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
+    await db.query("DELETE FROM driver_profiles WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM users WHERE id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("UPDATE users SET stripe_customer_id=$2, stripe_payment_method_id=$3 WHERE id=$1", [FIXTURES.rider.id, cardBefore?.stripe_customer_id ?? null, cardBefore?.stripe_payment_method_id ?? null]).catch(() => {});
-    await db.query("UPDATE users SET stripe_customer_id=NULL, stripe_payment_method_id=NULL WHERE id=$1", [FIXTURES.driver.id]).catch(() => {});
   }
 }
