@@ -60,6 +60,11 @@ const SCREENS = [
   { role: "visitor", path: "/forgot-password" }, { role: "visitor", path: "/terms" }, { role: "visitor", path: "/privacy" },
   // The link a rider is emailed to reset their password (2026-09-29): the page must read the token from it.
   { role: "visitor", path: "/reset-password?token=e2e-not-a-real-token" }, { role: "visitor", path: "/reset-password" },
+  // Car rental is public to view (WO #11107/#11153): a signed-out visitor sees
+  // listed cars on /rent and is prompted to sign in to book or list (button-rent-sign-in,
+  // -sign-up); /admin signed-out shows the operator sign-in prompt (button-admin-sign-in),
+  // not a 404 or a crash.
+  { role: "visitor", path: "/rent" }, { role: "visitor", path: "/admin" },
   { role: "rider", path: "/" }, { role: "rider", path: "/rent" }, { role: "rider", path: "/ratings" }, { role: "rider", path: "/payments" }, { role: "rider", path: "/card-setup" },
   { role: "driver", path: "/" }, { role: "driver", path: "/driver/insights" },
   { role: "admin", path: "/admin" }, { role: "admin", path: "/" },

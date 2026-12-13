@@ -97,6 +97,11 @@ export default function AdminDashboard() {
   const [, setLocation] = useLocation();
   const isAdmin = !!(user?.isAdmin || user?.isSuperAdmin);
   const pendingNav = useAdminNavPendingCounts(isAdmin);
+  // Every hook runs before the guards below. A guard that returns early must
+  // never sit above a hook, or the number of hooks changes between renders and
+  // React throws #310 — the signed-in-admin crash the public-routes change hit
+  // when authLoading flipped true→false and this hook ran only on the 2nd render.
+  const flags = useFeatureFlags();
 
   if (authLoading) {
     return (
@@ -164,7 +169,6 @@ export default function AdminDashboard() {
     { id: "reports", label: "Reports", icon: FileBarChart },
   ];
   // Commercial riders is a new surface, on per deployment (COMMERCIAL_ENABLED).
-  const flags = useFeatureFlags();
   const visibleTabs = tabs.filter((t) => (t.id !== "organizations" || flags.commercialEnabled || flags.fleetEnabled) && (t.id !== "rentals" || flags.rentalEnabled));
 
   return (
