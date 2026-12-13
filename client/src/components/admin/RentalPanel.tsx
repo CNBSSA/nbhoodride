@@ -226,6 +226,8 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
   const [photos, setPhotos] = useState<string[]>(() => car?.photos ?? []);
   const [address, setAddress] = useState(() => car?.pickupLocation?.address ?? "");
   const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(() => car?.pickupLocation ?? null);
+  // True only once a place is chosen from the suggestions this session.
+  const [pickupPicked, setPickupPicked] = useState(false);
   const pickupForSave = (): { lat: number; lng: number; address: string } | null => {
     if (pickup) return pickup;
     if (car?.pickupLocation && address.trim() === car.pickupLocation.address) return car.pickupLocation;
@@ -234,7 +236,13 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
   };
   const save = useMutation({
     mutationFn: async () => {
-      const body = { ...f, year: Number(f.year), seats: Number(f.seats), milesPerDay: Number(f.milesPerDay), photos, pickupLocation: pickupForSave() };
+      // Add: always send the pick-up. Edit: send it only when a new place was
+      // chosen from the suggestions this session; otherwise omit it so an
+      // unrelated edit never wipes the saved coordinates and unlists the car
+      // (Gate-2 cure, WO #11151/#11154).
+      const body: Record<string, any> = { ...f, year: Number(f.year), seats: Number(f.seats), milesPerDay: Number(f.milesPerDay), photos };
+      if (!isEdit) body.pickupLocation = pickupForSave();
+      else if (pickupPicked && pickup) body.pickupLocation = pickup;
       const res = await apiRequest(isEdit ? "PATCH" : "POST", isEdit ? `/api/admin/rental/cars/${car!.id}` : "/api/admin/rental/cars", body);
       return res.json();
     },
@@ -264,7 +272,7 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
         {field("lateHourFee", "Per late hour ($)", "number")}{field("weeklyDriverRent", "Weekly rent for a driver ($, blank = not offered)", "number")}
         {field("inspectionExpires", "Inspection expires", "date")}{field("registrationExpires", "Registration expires", "date")}{field("insuranceExpires", "Insurance expires", "date")}
       </div>
-      <AddressAutocomplete value={address} onChange={(v) => { setAddress(v); setPickup(null); }} onSelect={(s) => { setAddress(s.label); setPickup({ lat: s.lat, lng: s.lng, address: s.label }); }} placeholder="Pick-up place" data-testid={isEdit ? `input-edit-fleet-pickup-${car!.id}` : "input-fleet-pickup"} />
+      <AddressAutocomplete value={address} onChange={(v) => { setAddress(v); setPickup(null); setPickupPicked(false); }} onSelect={(s) => { setAddress(s.label); setPickup({ lat: s.lat, lng: s.lng, address: s.label }); setPickupPicked(true); }} placeholder="Pick-up place" data-testid={isEdit ? `input-edit-fleet-pickup-${car!.id}` : "input-fleet-pickup"} />
       {photos.length > 0 && (
         <ul className="text-xs space-y-1" data-testid={isEdit ? `list-edit-fleet-photos-${car!.id}` : undefined}>
           {photos.map((p, i) => (
