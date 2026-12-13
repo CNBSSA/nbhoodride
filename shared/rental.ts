@@ -11,8 +11,10 @@
  *     hold lasts seven days; a longer rental would outlive its own deposit.
  *     Weekly rentals for drivers come with phase 3 and are paid differently.
  *   - MAX_CAR_AGE_YEARS = 12. The Maryland rideshare vehicle limit as found
- *     in research, to be confirmed by counsel; applied to every listed car so
- *     "listed" always means "qualified".
+ *     in research, to be confirmed by counsel; applied to company-fleet and
+ *     unknown-kind rental cars. Private rentals with a valid state inspection
+ *     are exempt from the age cap (Work #11346); external fleet-account cars
+ *     that carry riders still use the same constant via fleetCarProblems.
  *   - Cancelling is free until the car is collected: no money moves before
  *     collection, so there is nothing to keep.
  *   - No grace for a late return (Festus, 2026-09-27): every hour started
@@ -88,12 +90,26 @@ const expiresAfter = (d: Date | string | null | undefined, now: Date): boolean =
  * Why a car may not be listed, in words an admin can act on. Empty = qualified.
  * A car is listed only while this is empty, and the sweep hides it the day it
  * stops being so.
+ *
+ * Owner-kind rules (Work #11346, Chairman 12 Dec 2026):
+ *   - Only an explicit `ownerKind === "fleet"` skips the safety-inspection
+ *     date as a listing/sweep blocker. Registration and insurance stay hard.
+ *     No fake inspection date is invented; missing inspection is simply not a
+ *     problem for company fleet.
+ *   - Only an explicit `ownerKind === "private"` skips the 12-model-year age
+ *     limit, and only when the mandatory checked/valid state inspection (and
+ *     the other private-owner papers/review) still apply. Age alone must not
+ *     block an old private car that has a valid inspection on file.
+ *   - Missing, null or unknown ownerKind receives neither relaxation
+ *     (fail closed).
  */
 export function qualificationProblems(car: CarForQualification, now: Date = new Date()): string[] {
   const out: string[] = [];
+  const isFleet = car.ownerKind === "fleet";
+  const isPrivate = car.ownerKind === "private";
   const year = Number(car.year);
-  if (!Number.isInteger(year)) out.push("Model year is missing.");
-  else if (year < now.getUTCFullYear() - MAX_CAR_AGE_YEARS) out.push(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
+  if (car.year == null || !Number.isInteger(year)) out.push("Model year is missing.");
+  else if (!isPrivate && year < now.getUTCFullYear() - MAX_CAR_AGE_YEARS) out.push(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
   const seats = Number(car.seats);
   if (!Number.isInteger(seats) || seats < 2) out.push("Number of seats is missing.");
   else if (seats > MAX_SEATS) out.push(`The car seats more than ${MAX_SEATS} including the driver.`);
@@ -107,10 +123,12 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
   if (depositWrong) out.push(depositWrong);
   const p = car.pickupLocation;
   if (!p || !Number.isFinite(Number(p.lat)) || !Number.isFinite(Number(p.lng)) || !String(p.address ?? "").trim()) out.push("Pick-up place is missing.");
-  if (!expiresAfter(car.inspectionExpires, now)) out.push("Safety inspection is missing or expired.");
+  // Company fleet: the Chairman guarantees roadworthiness; inspection is not a
+  // listing blocker. Private and unknown kinds still require a future expiry.
+  if (!isFleet && !expiresAfter(car.inspectionExpires, now)) out.push("Safety inspection is missing or expired.");
   if (!expiresAfter(car.registrationExpires, now)) out.push("Registration is missing or expired.");
   if (!expiresAfter(car.insuranceExpires, now)) out.push("Insurance is missing or expired.");
-  if (car.ownerKind === "private") {
+  if (isPrivate) {
     const docs: Array<[string, unknown]> = [
       ["registration card", car.registrationDocUrl], ["insurance card", car.insuranceDocUrl],
       ["inspection certificate", car.inspectionDocUrl], ["proof of ownership or the owner's permission", car.ownershipDocUrl],
@@ -122,12 +140,18 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
   return out;
 }
 
-/** The expiry dates that fall on one of the warning days, for the owner's reminder. */
-export function expiryWarnings(car: Pick<CarForQualification, "inspectionExpires" | "registrationExpires" | "insuranceExpires">, now: Date = new Date()): Array<{ document: string; daysLeft: number }> {
+/**
+ * The expiry dates that fall on one of the warning days, for the owner's reminder.
+ * Company-rental-fleet cars (`ownerKind === "fleet"`) are not warned for safety
+ * inspection — it is not a requirement for them. Registration and insurance
+ * warnings remain. Callers that omit ownerKind (e.g. external fleet-account
+ * cars via fleetCarProblems) keep every document warning unchanged.
+ */
+export function expiryWarnings(car: Pick<CarForQualification, "ownerKind" | "inspectionExpires" | "registrationExpires" | "insuranceExpires">, now: Date = new Date()): Array<{ document: string; daysLeft: number }> {
   const out: Array<{ document: string; daysLeft: number }> = [];
-  const docs: Array<[string, Date | string | null | undefined]> = [
-    ["safety inspection", car.inspectionExpires], ["registration", car.registrationExpires], ["insurance", car.insuranceExpires],
-  ];
+  const docs: Array<[string, Date | string | null | undefined]> = [];
+  if (car.ownerKind !== "fleet") docs.push(["safety inspection", car.inspectionExpires]);
+  docs.push(["registration", car.registrationExpires], ["insurance", car.insuranceExpires]);
   for (const [document, d] of docs) {
     if (!d) continue;
     const daysLeft = Math.ceil((new Date(d).getTime() - now.getTime()) / DAY_MS);

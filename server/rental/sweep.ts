@@ -1,9 +1,11 @@
 /**
  * The rental sweep, hourly from the minute sweep while RENTAL_ENABLED is on:
- *   - a listed car whose inspection, registration or insurance has lapsed
- *     (or that stops qualifying for any other reason) is hidden at once, and
- *     ops are told which car and why, including any confirmed rental on it;
- *   - once a day, 30 and 7 days before a document expires, ops are warned.
+ *   - a listed car that stops qualifying (registration/insurance hard for all;
+ *     inspection hard for private/unknown only — company fleet inspection is
+ *     not a hide reason per Work #11346) is hidden at once, and ops are told
+ *     which car and why, including any confirmed rental on it;
+ *   - once a day, 30 and 7 days before a required document expires, ops are
+ *     warned (company fleet is not warned for safety inspection).
  */
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "../db";

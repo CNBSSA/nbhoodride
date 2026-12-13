@@ -55,14 +55,16 @@ export async function run({ base, db, server }) {
     check("an admin adds a fleet car; it starts hidden", bare.status === 200 && bare.json?.status === "hidden" && bare.json?.ownerKind === "fleet", JSON.stringify(bare.json?.message ?? bare.json?.status));
     const carId = bare.json?.id; carIds.push(carId);
     const tooSoon = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "listed" });
-    check("listing it before its papers are in is refused, naming every gap", tooSoon.status === 409 && ["VIN", "photos", "inspection", "Registration", "Insurance", "Pick-up"].every((w) => (tooSoon.json?.problems ?? []).join(" ").includes(w)), JSON.stringify(tooSoon.json?.problems));
+    // WO #11346: company-fleet listing no longer names inspection as a gap.
+    check("listing it before its papers are in is refused, naming every gap", tooSoon.status === 409 && ["VIN", "photos", "Registration", "Insurance", "Pick-up"].every((w) => (tooSoon.json?.problems ?? []).join(" ").includes(w)) && !(tooSoon.json?.problems ?? []).join(" ").match(/inspection/i), JSON.stringify(tooSoon.json?.problems));
     const riderPhoto = await upload(rider);
     const notYours = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { photos: [riderPhoto] });
     check("a photo someone else uploaded cannot be put on a car", notYours.status === 403, `${notYours.status} ${notYours.json?.message}`);
     const photos = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
     check("the admin uploads four photos to PG Ride's own store", photos.every(Boolean));
+    // No inspection date written for company fleet (WO #11346) — registration and insurance remain.
     const ready = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, {
-      vin: "2T1BURHE5JC000001", photos, inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
+      vin: "2T1BURHE5JC000001", photos, registrationExpires: inAYear, insuranceExpires: inAYear,
       pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" }, status: "listed",
     });
     check("with its papers in, it lists", ready.status === 200 && ready.json?.status === "listed", JSON.stringify(ready.json?.problems ?? ready.json?.message ?? ready.json?.status));

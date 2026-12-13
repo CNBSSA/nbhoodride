@@ -61,7 +61,7 @@ async function verifiedPhotoList(raw: unknown, ownerUserId: string, what: string
 }
 
 /** The fields an admin may set on a fleet car, validated. Photos are checked against the acting admin's uploads. */
-export async function carFields(body: any, actorId: string, existing?: RentalCar, opts: { allowDriverRent?: boolean } = { allowDriverRent: true }): Promise<Partial<typeof rentalCars.$inferInsert>> {
+export async function carFields(body: any, actorId: string, existing?: RentalCar, opts: { allowDriverRent?: boolean; ownerKind?: string | null } = { allowDriverRent: true }): Promise<Partial<typeof rentalCars.$inferInsert>> {
   const out: Partial<typeof rentalCars.$inferInsert> = {};
   const has = (k: string) => body && Object.prototype.hasOwnProperty.call(body, k);
   for (const k of ["make", "model", "color"] as const) {
@@ -69,7 +69,18 @@ export async function carFields(body: any, actorId: string, existing?: RentalCar
   }
   if (has("licensePlate")) { const v = clean(body.licensePlate, 12).toUpperCase(); if (!/^[A-Z0-9\- ]{2,10}$/.test(v)) throw new RentalError("Licence plate must be 2 to 10 letters or digits."); out.licensePlate = v; }
   if (has("vin")) out.vin = clean(body.vin, 17).toUpperCase() || null;
-  if (has("year")) { const v = intOr(body.year, null); const max = new Date().getUTCFullYear() + 1; if (!Number.isInteger(v) || (v as number) < 1990 || (v as number) > max) throw new RentalError(`Model year must be between 1990 and ${max}.`); out.year = v as number; }
+  // Private rentals may be older than 12 years when a valid inspection is on
+  // file (WO #11346); the 1990 floor must not back-door-block them. Fleet and
+  // unknown kinds keep the 1990 input floor; fleet age is still enforced by
+  // qualificationProblems. Impermissible future years refuse either way.
+  if (has("year")) {
+    const v = intOr(body.year, null);
+    const max = new Date().getUTCFullYear() + 1;
+    const kind = existing?.ownerKind ?? opts.ownerKind ?? null;
+    const yearMin = kind === "private" ? 1900 : 1990;
+    if (!Number.isInteger(v) || (v as number) < yearMin || (v as number) > max) throw new RentalError(`Model year must be between ${yearMin} and ${max}.`);
+    out.year = v as number;
+  }
   if (has("seats")) { const v = intOr(body.seats, null); if (!Number.isInteger(v) || (v as number) < 2 || (v as number) > 15) throw new RentalError("Seats must be a whole number."); out.seats = v as number; }
   if (has("vehicleType")) { const v = clean(body.vehicleType, 20); if (!(VEHICLE_TYPES as readonly string[]).includes(v)) throw new RentalError("Unknown vehicle class."); out.vehicleType = v; }
   if (has("milesPerDay")) { const v = intOr(body.milesPerDay, 0); if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 2000) throw new RentalError("Miles per day must be a whole number, 0 for unlimited."); out.milesPerDay = v as number; }
@@ -130,7 +141,7 @@ export async function createFleetCar(body: any, actorId: string): Promise<Rental
   const required = ["make", "model", "year", "color", "licensePlate", "dailyPrice"];
   const missing = required.filter((k) => body?.[k] === undefined || body?.[k] === null || body?.[k] === "");
   if (missing.length) throw new RentalError(`Missing: ${missing.join(", ")}.`);
-  const fields = await carFields(body, actorId);
+  const fields = await carFields(body, actorId, undefined, { ownerKind: "fleet" });
   const [car] = await db.insert(rentalCars).values({
     ownerKind: "fleet", ownerUserId: null, status: "hidden", hiddenReason: "Not listed yet.",
     createdBy: actorId, ...(fields as any),

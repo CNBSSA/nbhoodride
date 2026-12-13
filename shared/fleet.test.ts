@@ -97,4 +97,11 @@ describe("a fleet's cars are checked like any car on PG Ride", () => {
     expect(FLEET_CAR_REVIEWED_FIELDS).not.toContain("color");
     expect(FLEET_CAR_REVIEWED_FIELDS).not.toContain("photos");
   });
+  // WO #11346 regression: rental-listing inspection/age relaxations must not
+  // touch external fleet-account cars that carry riders.
+  it("23. WO #11346: external fleet-account inspection and 12-year rules remain", () => {
+    expect(fleetCarProblems({ ...good, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+    expect(fleetCarProblems({ ...good, year: 2010 }, now).join(" ")).toMatch(/more than 12 model years/);
+    expect(fleetCarProblems({ ...good, year: now.getUTCFullYear() - 12 }, now)).toEqual([]);
+  });
 });

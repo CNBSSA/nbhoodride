@@ -190,7 +190,7 @@ function FleetCars() {
             )}
             {car.ownerKind === "private" && car.reviewStatus === "pending" && <OwnerCarReview carId={car.id} />}
             <EngineControl car={car} />
-            <p className="text-xs text-muted-foreground">{money(car.dailyPrice)}/day · deposit {money(car.deposit)} · {car.weeklyDriverRent ? `drivers ${money(car.weeklyDriverRent)}/week` : "not offered to drivers"} · {car.photos.length} photos · inspection {day(car.inspectionExpires) || "—"} · registration {day(car.registrationExpires) || "—"} · insurance {day(car.insuranceExpires) || "—"}</p>
+            <p className="text-xs text-muted-foreground">{money(car.dailyPrice)}/day · deposit {money(car.deposit)} · {car.weeklyDriverRent ? `drivers ${money(car.weeklyDriverRent)}/week` : "not offered to drivers"} · {car.photos.length} photos · {car.ownerKind === "private" ? <>inspection {day(car.inspectionExpires) || "—"} · </> : null}registration {day(car.registrationExpires) || "—"} · insurance {day(car.insuranceExpires) || "—"}</p>
             {car.problems.length > 0 && <ul className="text-xs text-destructive list-disc pl-4">{car.problems.map((p) => <li key={p}>{p}</li>)}</ul>}
             {car.status === "hidden" && car.hiddenReason && car.problems.length === 0 && <p className="text-xs text-muted-foreground">{car.hiddenReason}</p>}
             <div className="flex flex-wrap gap-2 pt-1">
@@ -208,14 +208,16 @@ function FleetCars() {
   );
 }
 
-const emptyFleetForm = () => ({ make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", weeklyDriverRent: "", inspectionExpires: "", registrationExpires: "", insuranceExpires: "" });
+// Company-fleet form: no inspection-expiry control (WO #11346). Registration
+// and insurance remain. Historic inspection values on the row are left alone.
+const emptyFleetForm = () => ({ make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", weeklyDriverRent: "", registrationExpires: "", insuranceExpires: "" });
 
 function fleetFormFromCar(car: AdminCar) {
   return {
     make: car.make, model: car.model, year: String(car.year), color: car.color, seats: String(car.seats), vehicleType: car.vehicleType,
     licensePlate: car.licensePlate, vin: car.vin ?? "", dailyPrice: car.dailyPrice, deposit: car.deposit, milesPerDay: String(car.milesPerDay),
     extraMileFee: car.extraMileFee, lateHourFee: car.lateHourFee, weeklyDriverRent: car.weeklyDriverRent ?? "",
-    inspectionExpires: day(car.inspectionExpires), registrationExpires: day(car.registrationExpires), insuranceExpires: day(car.insuranceExpires),
+    registrationExpires: day(car.registrationExpires), insuranceExpires: day(car.insuranceExpires),
   };
 }
 
@@ -270,7 +272,7 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
         {field("dailyPrice", "Price per day ($)", "number")}{field("deposit", "Deposit ($100 to $1,000; blank = $250)", "number")}
         {field("milesPerDay", "Miles a day (0 = unlimited)", "number")}{field("extraMileFee", "Per extra mile ($)", "number")}
         {field("lateHourFee", "Per late hour ($)", "number")}{field("weeklyDriverRent", "Weekly rent for a driver ($, blank = not offered)", "number")}
-        {field("inspectionExpires", "Inspection expires", "date")}{field("registrationExpires", "Registration expires", "date")}{field("insuranceExpires", "Insurance expires", "date")}
+        {field("registrationExpires", "Registration expires", "date")}{field("insuranceExpires", "Insurance expires", "date")}
       </div>
       <AddressAutocomplete value={address} onChange={(v) => { setAddress(v); setPickup(null); setPickupPicked(false); }} onSelect={(s) => { setAddress(s.label); setPickup({ lat: s.lat, lng: s.lng, address: s.label }); setPickupPicked(true); }} placeholder="Pick-up place" data-testid={isEdit ? `input-edit-fleet-pickup-${car!.id}` : "input-fleet-pickup"} />
       {photos.length > 0 && (

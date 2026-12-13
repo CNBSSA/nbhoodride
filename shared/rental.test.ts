@@ -1,20 +1,28 @@
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS } from "./rental";
+import { qualificationProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
 
 const now = new Date("2026-09-27T12:00:00Z");
 const inAYear = new Date("2027-09-27T00:00:00Z");
+/** Explicit owner-kind fixtures (WO #11346): never leave kind ambiguous in new coverage. */
 const good = {
   year: 2022, seats: 5, licensePlate: "3AB1234", vin: "1HGCM82633A004352",
   photos: ["/a", "/b", "/c", "/d"], dailyPrice: "49.00", deposit: "200.00",
   pickupLocation: { lat: 38.9, lng: -76.8, address: "PG Ride lot, Largo, MD" },
   inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
 };
+const goodFleet = { ...good, ownerKind: "fleet" as const };
+const goodPrivate = {
+  ...good, ownerKind: "private" as const, reviewStatus: "approved",
+  registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o",
+};
 
 describe("qualificationProblems", () => {
-  it("a complete, current car qualifies", () => {
+  it("a complete, current car with unknown owner kind still qualifies when inspection is present", () => {
+    // Pre-#11346 fixture shape kept: missing ownerKind fails closed on rules,
+    // so inspection and age still apply — this car has both.
     expect(qualificationProblems(good, now)).toEqual([]);
   });
-  it("names every missing or failing item", () => {
+  it("names every missing or failing item for an unknown owner kind (fail closed)", () => {
     const p = qualificationProblems({ ...good, year: 2010, seats: 12, vin: "SHORT", photos: ["/a"], inspectionExpires: null, insuranceExpires: new Date("2026-01-01") }, now);
     expect(p.join(" | ")).toMatch(/more than 12 model years/);
     expect(p.join(" | ")).toMatch(/more than 8/);
@@ -25,12 +33,97 @@ describe("qualificationProblems", () => {
     expect(p.join(" | ")).not.toMatch(/Registration/);
   });
   it("a document expiring right now is expired", () => {
-    expect(qualificationProblems({ ...good, registrationExpires: now }, now)).toContain("Registration is missing or expired.");
+    expect(qualificationProblems({ ...goodFleet, registrationExpires: now }, now)).toContain("Registration is missing or expired.");
   });
   it("VINs never contain I, O or Q", () => {
     expect(isPlausibleVin("1HGCM82633A004352")).toBe(true);
     expect(isPlausibleVin("1HGCM82633A00435O")).toBe(false);
     expect(isPlausibleVin("")).toBe(false);
+  });
+});
+
+describe("WO #11346 company-fleet inspection bypass", () => {
+  it("1. otherwise qualified fleet with null inspection: no problems", () => {
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null }, now)).toEqual([]);
+  });
+  it("2. fleet with expired inspection or inspection exactly now: still no inspection problem", () => {
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: new Date("2026-01-01") }, now)).toEqual([]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: now }, now)).toEqual([]);
+  });
+  it("3. fleet missing / expired / exact-now registration: blocked each time", () => {
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: null }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: new Date("2026-01-01") }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: now }, now)).toEqual(["Registration is missing or expired."]);
+  });
+  it("4. fleet missing / expired / exact-now insurance: blocked each time", () => {
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: null }, now)).toEqual(["Insurance is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: new Date("2026-01-01") }, now)).toEqual(["Insurance is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: now }, now)).toEqual(["Insurance is missing or expired."]);
+  });
+  it("5. fleet missing inspection AND missing registration/insurance: blocked only for hard docs", () => {
+    const p = qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: null, insuranceExpires: null }, now);
+    expect(p).toEqual(["Registration is missing or expired.", "Insurance is missing or expired."]);
+    expect(p.join(" ")).not.toMatch(/inspection/i);
+  });
+  it("6. fleet with too few photos and missing pick-up: blocked", () => {
+    const p = qualificationProblems({ ...goodFleet, inspectionExpires: null, photos: ["/a"], pickupLocation: null }, now);
+    expect(p.join(" | ")).toMatch(new RegExp(`${MIN_PHOTOS} photos`));
+    expect(p.join(" | ")).toMatch(/Pick-up place is missing/);
+  });
+  it("7. fleet age boundary at a fixed clock: year = now-12 passes; one year older blocked", () => {
+    const yPass = now.getUTCFullYear() - MAX_CAR_AGE_YEARS; // 2014 in 2026
+    const yFail = yPass - 1; // 2013 in 2026
+    expect(qualificationProblems({ ...goodFleet, year: yPass, inspectionExpires: null }, now)).toEqual([]);
+    expect(qualificationProblems({ ...goodFleet, year: yFail, inspectionExpires: null }, now)).toContain(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
+    // 2014-in-2027 boundary: same 2014 car fails once the clock rolls to 2027
+    const jan2027 = new Date("2027-01-01T00:00:00Z");
+    expect(qualificationProblems({ ...goodFleet, year: 2014, inspectionExpires: null, registrationExpires: new Date("2028-01-01"), insuranceExpires: new Date("2028-01-01") }, jan2027))
+      .toContain(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
+    expect(qualificationProblems({ ...goodFleet, year: 2014, inspectionExpires: null }, now)).toEqual([]);
+  });
+});
+
+describe("WO #11346 private age exemption with mandatory inspection", () => {
+  it("8. old private car well beyond 12 years with valid inspection and papers: qualifies", () => {
+    expect(qualificationProblems({ ...goodPrivate, year: 2005 }, now)).toEqual([]);
+    expect(qualificationProblems({ ...goodPrivate, year: 1988 }, now)).toEqual([]);
+  });
+  it("9. old private missing/expired/exact-now inspection, missing certificate, pending/rejected review: blocked each time", () => {
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, inspectionExpires: new Date("2026-01-01") }, now)).toContain("Safety inspection is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, inspectionExpires: now }, now)).toContain("Safety inspection is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, inspectionDocUrl: null }, now).join(" ")).toMatch(/inspection certificate/);
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, reviewStatus: "pending" }, now).join(" ")).toMatch(/has not checked the papers/);
+    expect(qualificationProblems({ ...goodPrivate, year: 2005, reviewStatus: "rejected" }, now).join(" ")).toMatch(/could not accept/);
+  });
+  it("10. young private missing/expired inspection: blocked (inspection mandatory at any age)", () => {
+    expect(qualificationProblems({ ...goodPrivate, year: 2022, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, year: 2022, inspectionExpires: new Date("2026-01-01") }, now)).toContain("Safety inspection is missing or expired.");
+  });
+  it("11. private missing/expired registration and insurance including exact-now: blocked", () => {
+    expect(qualificationProblems({ ...goodPrivate, registrationExpires: null }, now)).toContain("Registration is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, registrationExpires: now }, now)).toContain("Registration is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, insuranceExpires: null }, now)).toContain("Insurance is missing or expired.");
+    expect(qualificationProblems({ ...goodPrivate, insuranceExpires: now }, now)).toContain("Insurance is missing or expired.");
+  });
+  it("12. private too few photos, missing pick-up, missing ownership paper and missing year: blocked", () => {
+    const p = qualificationProblems({ ...goodPrivate, photos: ["/a"], pickupLocation: null, ownershipDocUrl: null, year: null }, now);
+    expect(p.join(" | ")).toMatch(/Model year is missing/);
+    expect(p.join(" | ")).toMatch(new RegExp(`${MIN_PHOTOS} photos`));
+    expect(p.join(" | ")).toMatch(/Pick-up place is missing/);
+    expect(p.join(" | ")).toMatch(/proof of ownership/);
+  });
+  it("13. missing/null/unknown ownerKind receives neither fleet inspection bypass nor private age exemption", () => {
+    for (const kind of [undefined, null, "", "company", "pg", "Fleet"] as const) {
+      const base = { ...good, ownerKind: kind as any, year: 2005, inspectionExpires: null };
+      const p = qualificationProblems(base, now).join(" | ");
+      expect(p).toMatch(/more than 12 model years/);
+      expect(p).toMatch(/inspection is missing or expired/);
+    }
+  });
+  it("14. private pre-1990 year is not an age qualification problem when otherwise valid", () => {
+    expect(qualificationProblems({ ...goodPrivate, year: 1985 }, now)).toEqual([]);
+    expect(qualificationProblems({ ...goodPrivate, year: Number.NaN }, now)).toContain("Model year is missing.");
   });
 });
 
@@ -100,6 +193,22 @@ describe("expiryWarnings", () => {
       { document: "safety inspection", daysLeft: 30 }, { document: "registration", daysLeft: 7 },
     ]);
   });
+  it("22. company rental fleet is not warned for safety inspection; registration/insurance remain", () => {
+    const d = (days: number) => new Date(now.getTime() + days * 86400_000);
+    expect(expiryWarnings({ ownerKind: "fleet", inspectionExpires: d(30), registrationExpires: d(7), insuranceExpires: d(30) }, now)).toEqual([
+      { document: "registration", daysLeft: 7 }, { document: "insurance", daysLeft: 30 },
+    ]);
+  });
+  it("22b. private and unknown kinds keep inspection warnings (external fleet-account caller unchanged)", () => {
+    const d = (days: number) => new Date(now.getTime() + days * 86400_000);
+    expect(expiryWarnings({ ownerKind: "private", inspectionExpires: d(30), registrationExpires: d(12), insuranceExpires: d(12) }, now)).toEqual([
+      { document: "safety inspection", daysLeft: 30 },
+    ]);
+    // No ownerKind — same shape fleet/cars.ts uses for external fleet-account cars
+    expect(expiryWarnings({ inspectionExpires: d(7), registrationExpires: d(12), insuranceExpires: d(12) }, now)).toEqual([
+      { document: "safety inspection", daysLeft: 7 },
+    ]);
+  });
 });
 
 import { quoteDriverAssignment, fleetDriverMayDrive, MAX_DRIVER_WEEKS } from "./rental";
@@ -141,18 +250,17 @@ describe("fleetDriverMayDrive", () => {
 import { ownerSplit, RENTAL_PLATFORM_SHARE } from "./rental";
 
 describe("private owner cars", () => {
-  const privateCar = { ...good, ownerKind: "private", reviewStatus: "approved", registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o" };
   it("an approved private car with its papers qualifies", () => {
-    expect(qualificationProblems(privateCar, now)).toEqual([]);
+    expect(qualificationProblems(goodPrivate, now)).toEqual([]);
   });
   it("it needs all four papers and PG Ride's check", () => {
-    const p = qualificationProblems({ ...privateCar, ownershipDocUrl: null, reviewStatus: "pending" }, now).join(" | ");
+    const p = qualificationProblems({ ...goodPrivate, ownershipDocUrl: null, reviewStatus: "pending" }, now).join(" | ");
     expect(p).toMatch(/proof of ownership/);
     expect(p).toMatch(/has not checked the papers/);
-    expect(qualificationProblems({ ...privateCar, reviewStatus: "rejected" }, now).join(" ")).toMatch(/could not accept/);
+    expect(qualificationProblems({ ...goodPrivate, reviewStatus: "rejected" }, now).join(" ")).toMatch(/could not accept/);
   });
   it("a fleet car is not asked for owner papers", () => {
-    expect(qualificationProblems({ ...good, ownerKind: "fleet" }, now)).toEqual([]);
+    expect(qualificationProblems(goodFleet, now)).toEqual([]);
   });
 });
 
