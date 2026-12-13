@@ -77,6 +77,8 @@ const SCREENS = [
 
 /** The name of the extra pass below, so BUTTON_AUDIT_ONLY can run it on its own. */
 const UNAUTHORISED_PREFS = "unauthorised-preferences";
+/** The name of the admin fleet-car edit pass, so BUTTON_AUDIT_ONLY can run it alone. */
+const FLEET_CAR_EDIT = "admin-fleet-car-edit";
 
 /** BUTTON_AUDIT_ONLY="rider /" runs one screen (or "unauthorised-preferences"); BUTTON_AUDIT_VERBOSE=1 prints every press. */
 const ONLY = process.env.BUTTON_AUDIT_ONLY || "";
@@ -307,6 +309,68 @@ async function auditUnauthorisedPreferences(browser, base) {
   }
 }
 
+/**
+ * The admin Car-rental tab is journey-covered (its buttons are baselined), so
+ * the every-screen loop never opens it. The fleet-car EDIT form (WO
+ * #11151/#11154) must still be pressed by real seeded use — and editing a car
+ * must never wipe its pick-up or unlist it (Bugbot). This pass opens the tab,
+ * drives the edit of the seeded listed fleet car, presses all four edit
+ * buttons, and checks a price-only save keeps the car listed with its pick-up.
+ */
+async function auditFleetCarEdit(browser, base) {
+  const id = "e2e-rental-car";
+  const context = await browser.newContext({ viewport: VIEWPORT, isMobile: true, hasTouch: true });
+  const page = await context.newPage();
+  const name = "admin / (fleet-car edit)";
+  const press = async (testid) => { await page.locator(`[data-testid="${testid}"]`).first().click({ timeout: 5000 }); pressed.add(testid); };
+  const openForm = async () => {
+    await press(`button-edit-fleet-car-${id}`);
+    await page.locator(`[data-testid="form-edit-fleet-car-${id}"]`).waitFor({ state: "visible", timeout: 5000 });
+  };
+  try {
+    await loginAs(page, base, ROLE_USER.admin);
+    const w = watch(page);
+    await page.goto(base + "/admin", { waitUntil: "domcontentloaded" });
+    await afterLoad(page, {});
+    // Mobile viewport: the mobile top-bar nav is the visible one (the desktop
+    // aside is display:none here).
+    await page.locator('[data-testid="nav-mobile-rentals"]').first().click({ timeout: 5000 });
+    await page.locator(`[data-testid="button-edit-fleet-car-${id}"]`).waitFor({ state: "visible", timeout: 8000 });
+
+    // The cure check: open, change only the daily price, save — the car stays
+    // listed with its pick-up intact.
+    await openForm();
+    const price = page.locator(`[data-testid="input-edit-fleet-dailyPrice-${id}"]`).first();
+    await price.waitFor({ state: "visible", timeout: 5000 });
+    await price.fill("52");
+    await press(`button-save-edit-fleet-car-${id}`);
+    await page.waitForTimeout(800);
+
+    const car = await page.request.get(base + "/api/admin/rental/cars")
+      .then((r) => r.json()).then((rows) => (Array.isArray(rows) ? rows.find((c) => c.id === id) : null)).catch(() => null);
+    const listed = car?.status === "listed";
+    const pickupKept = !!car?.pickupLocation && String(car.pickupLocation.address || "").includes("PG Ride lot");
+    const priceSaved = String(car?.dailyPrice ?? "").startsWith("52");
+    check(`${name}: a price-only edit keeps the car listed with its pick-up (no unlist)`, listed && pickupKept && priceSaved,
+      `status=${car?.status} pickup=${JSON.stringify(car?.pickupLocation)} dailyPrice=${car?.dailyPrice}`);
+
+    // Cancel, then the photo picker — the two remaining edit buttons.
+    await openForm();
+    await press(`button-cancel-edit-fleet-car-${id}`);
+    await openForm();
+    await press(`button-edit-fleet-photos-${id}`);
+    for (let i = 0; i < 2; i++) await page.keyboard.press("Escape").catch(() => {});
+
+    const problems = await screenVerdict(page, w);
+    w.stop();
+    check(`${name}: the four edit buttons press and the screen stays clean`, problems.length === 0, problems.join("; "));
+  } catch (e) {
+    check(`${name}: audit ran`, false, String(e?.message ?? e).split("\n")[0]);
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
 async function auditScreen(browser, base, screen) {
   const { page } = await contextFor(browser, base, screen.role);
   const opts = {};
@@ -433,6 +497,7 @@ try {
     }
   }));
   if (!ONLY || ONLY === UNAUTHORISED_PREFS) await auditUnauthorisedPreferences(browser, server.base);
+  if (!ONLY || ONLY === FLEET_CAR_EDIT) await auditFleetCarEdit(browser, server.base);
 } finally {
   for (const { context } of contexts.values()) await context.close().catch(() => {});
   await browser.close();
