@@ -35,37 +35,79 @@ import { RentalError, holdingBookings, verifiedPhotoList } from "./cars";
 const clean = (v: unknown, max = 80) => String(v ?? "").trim().slice(0, max);
 const errText = (err: any) => String(err?.message ?? err ?? "unknown error").slice(0, 300);
 
-/** Charged card identity for a driver request — same pin as renters (WO #11375). */
-async function chargedDriverCardIdentity(userId: string, now: Date) {
+const STRIPE_TEMP_UNAVAILABLE =
+  "Payments are temporarily unavailable. Please try again in a few minutes. Nothing was charged.";
+const DRIVER_FRESH_CONSENT_NEEDED =
+  "Your saved card changed since you consented. Confirm the weekly rent again for the card that will be charged, then PG Ride can hand the car over.";
+
+type ChargedDriverCard = { customerId: string; paymentMethodId: string; last4: string; brand: string };
+
+/** Charged card identity for a driver request — same pin as renters (WO #11375). Fail closed on listing outage. */
+async function chargedDriverCardIdentity(userId: string, now: Date): Promise<ChargedDriverCard> {
   const u = await storage.getUser(userId);
   if (!u?.stripeCustomerId || !u?.stripePaymentMethodId) {
     throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
   }
-  try {
-    const methods = await stripeService.listCardPaymentMethods(u.stripeCustomerId);
-    const pm = methods.find((m) => m.id === u.stripePaymentMethodId);
-    if (!pm?.card) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
-    if (isCardExpired(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0, now)) {
-      throw new RentalError(
-        `Your ${formatCardBrandLabel(pm.card.brand ?? "card")} ending ${pm.card.last4 ?? "••••"} expired ${formatCardExpiry(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0)}. Add or choose another card before asking for the car.`,
-        400,
-      );
-    }
-    return {
-      customerId: u.stripeCustomerId,
-      paymentMethodId: pm.id,
-      last4: String(pm.card.last4 ?? "").slice(-4),
-      brand: String(pm.card.brand ?? "card"),
-    };
-  } catch (err) {
-    if (err instanceof RentalError) throw err;
-    return {
-      customerId: u.stripeCustomerId,
-      paymentMethodId: u.stripePaymentMethodId,
-      last4: "",
-      brand: "",
-    };
+  if (!stripeService.isEnabled) {
+    throw new RentalError("Card payments are not set up on this deployment, so a PG Ride car cannot be requested. Nothing will be charged.", 503);
   }
+  let methods;
+  try {
+    methods = await stripeService.listCardPaymentMethods(u.stripeCustomerId);
+  } catch (err) {
+    console.error("[rental] chargedDriverCardIdentity list failed:", errText(err));
+    throw new RentalError(STRIPE_TEMP_UNAVAILABLE, 503);
+  }
+  const pm = methods.find((m) => m.id === u.stripePaymentMethodId);
+  if (!pm?.card) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
+  if (isCardExpired(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0, now)) {
+    throw new RentalError(
+      `Your ${formatCardBrandLabel(pm.card.brand ?? "card")} ending ${pm.card.last4 ?? "••••"} expired ${formatCardExpiry(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0)}. Add or choose another card before asking for the car.`,
+      400,
+    );
+  }
+  const last4 = String(pm.card.last4 ?? "").slice(-4);
+  if (!last4) throw new RentalError(STRIPE_TEMP_UNAVAILABLE, 503);
+  return {
+    customerId: u.stripeCustomerId,
+    paymentMethodId: pm.id,
+    last4,
+    brand: String(pm.card.brand ?? "card"),
+  };
+}
+
+/**
+ * Card for driver hand-over / weekly / damage charges.
+ * With paymentConsent.paymentMethodId: charge that consented card (or refuse
+ * for fresh consent). Legacy assignments without consent PM: preferred card.
+ */
+async function driverCardForConsentedCharge(
+  assignment: DriverCarAssignment,
+  now: Date = new Date(),
+): Promise<{ customerId: string; paymentMethodId: string }> {
+  const consent = assignment.paymentConsent as Record<string, unknown> | null | undefined;
+  const consentedId = typeof consent?.paymentMethodId === "string" ? consent.paymentMethodId.trim() : "";
+  if (!consentedId) {
+    const card = await driverCard(assignment.driverUserId);
+    if (!card) throw new RentalError("the driver has no card on file", 409);
+    return card;
+  }
+  const u = await storage.getUser(assignment.driverUserId);
+  if (!u?.stripeCustomerId) throw new RentalError("the driver has no card on file", 409);
+  if (!stripeService.isEnabled) throw new RentalError(STRIPE_TEMP_UNAVAILABLE, 503);
+  let methods;
+  try {
+    methods = await stripeService.listCardPaymentMethods(u.stripeCustomerId);
+  } catch (err) {
+    console.error("[rental] driverCardForConsentedCharge list failed:", errText(err));
+    throw new RentalError(STRIPE_TEMP_UNAVAILABLE, 503);
+  }
+  const pm = methods.find((m) => m.id === consentedId);
+  if (!pm?.card) throw new RentalError(DRIVER_FRESH_CONSENT_NEEDED, 409);
+  if (isCardExpired(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0, now)) {
+    throw new RentalError(DRIVER_FRESH_CONSENT_NEEDED, 409);
+  }
+  return { customerId: u.stripeCustomerId, paymentMethodId: pm.id };
 }
 
 async function load(id: string): Promise<DriverCarAssignment> {
@@ -362,7 +404,7 @@ export async function chargeWeek(a: DriverCarAssignment, periodStart: Date, paid
     row = claimed;
     // Every retry asks Stripe first: a charge that went through is adopted, never repeated.
     try {
-      const card = await driverCard(a.driverUserId);
+      const card = await driverCardForConsentedCharge(a);
       const found = card && stripeService.isEnabled ? await stripeService.findRentalCharge(card.customerId, a.id, "driver_rent", keyPart) : null;
       if (found?.status === "succeeded") return markWeekPaid(a, row.id, found.id, paidFrom);
       if (found && !intentDeclined(found.status)) {
@@ -390,8 +432,13 @@ export async function chargeWeek(a: DriverCarAssignment, periodStart: Date, paid
     const fromCard = Math.round((Number(amount) - fromEarnings) * 100) / 100;
     if (fromCard <= 0) return markWeekPaid(a, row.id, null, paidFrom);
     if (!stripeService.isEnabled) throw new Declined(fromEarnings > 0 ? `${money(fromEarnings)} was taken from earnings; card payments are not set up on this deployment for the other ${money(fromCard)}` : "card payments are not set up on this deployment");
-    const card = await driverCard(a.driverUserId);
-    if (!card) throw new Declined(fromEarnings > 0 ? `${money(fromEarnings)} was taken from earnings and the driver has no card on file for the other ${money(fromCard)}` : "the driver has no card on file");
+    let card: { customerId: string; paymentMethodId: string };
+    try {
+      card = await driverCardForConsentedCharge(a);
+    } catch (err) {
+      if (err instanceof RentalError) throw new Declined(err.message);
+      throw new Declined(fromEarnings > 0 ? `${money(fromEarnings)} was taken from earnings and the driver has no card on file for the other ${money(fromCard)}` : "the driver has no card on file");
+    }
     let pi;
     try {
       pi = await stripeService.chargeRental({ amount: fromCard, ...card, bookingId: a.id, renterId: a.driverUserId, purpose: "driver_rent", keyPart, attempt: row.attempt });
@@ -566,8 +613,8 @@ export async function chargeDamage(a: DriverCarAssignment): Promise<DriverCarAss
     const fromCard = Math.round((owed - fromEarnings) * 100) / 100;
     if (fromCard <= 0) return a;
     if (!stripeService.isEnabled) throw new Error("card payments are not set up on this deployment");
-    const card = await driverCard(a.driverUserId);
-    if (!card) throw new Error("the driver has no card on file");
+    // Consented card for return/damage (WO #11375 cure 2).
+    const card = await driverCardForConsentedCharge(a);
     // A retry after a recorded decline is a new attempt (a new key), asked of
     // Stripe first; a lost answer is repeated under its own key (code review 2026-10-06).
     // Asked of Stripe whenever an earlier try may have reached it (a later
@@ -691,6 +738,41 @@ export async function hasFleetCar(driverUserId: string): Promise<boolean> {
   const [a] = await db.select({ id: driverCarAssignments.id }).from(driverCarAssignments)
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), inArray(driverCarAssignments.status, ["assigned", "active"]))).limit(1);
   return !!a;
+}
+
+/**
+ * Fresh driver rent consent for a replacement card (WO #11375 cure 2).
+ * Only while requested or assigned (before hand-over). Amounts to the cent.
+ */
+export async function refreshDriverRentConsent(
+  driverUserId: string,
+  body: any,
+  now: Date = new Date(),
+): Promise<DriverCarAssignment> {
+  const [a] = await db.select().from(driverCarAssignments)
+    .where(and(
+      eq(driverCarAssignments.driverUserId, driverUserId),
+      inArray(driverCarAssignments.status, ["requested", "assigned"]),
+    ))
+    .orderBy(desc(driverCarAssignments.createdAt)).limit(1);
+  if (!a) throw new RentalError("There is no open PG Ride car request to update consent for.", 409);
+  const fromEarnings = !!a.rentFromEarningsAgreedAt;
+  const quote = { weeklyRent: a.weeklyRent, weeks: a.weeks };
+  const consentErr = validateDriverRentConsent(body?.paymentConsent, quote, fromEarnings);
+  if (consentErr) throw new RentalError(consentErr, 400);
+  const charged = await chargedDriverCardIdentity(driverUserId, now);
+  const paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now, charged);
+  const [updated] = await db.update(driverCarAssignments).set({
+    paymentConsent,
+    paymentError: null,
+    updatedAt: now,
+  }).where(and(
+    eq(driverCarAssignments.id, a.id),
+    inArray(driverCarAssignments.status, ["requested", "assigned"]),
+  )).returning();
+  if (!updated) throw new RentalError("This request changed just now. Refresh and try again.", 409);
+  const { damageIntentId, ...rest } = updated;
+  return rest as DriverCarAssignment;
 }
 
 export { isNull };

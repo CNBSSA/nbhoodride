@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf, rentBookWithConsent } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, tinyPdf, rentBookWithConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * Private owners list their own cars (Car Rental Master Plan, phase 2;
@@ -12,7 +12,10 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf, rentBoo
  * the Friday payday pays them. A private car is never offered to drivers,
  * and changing what the car is sends it back to be checked.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_own", chargeMode: "decline" });
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const renter = new Session(base); await renter.login(FIXTURES.rider.email);
   const owner = new Session(base); await owner.csrf();
@@ -127,6 +130,8 @@ export async function run({ base, db, server }) {
     const { rows: [after] } = await db.query("SELECT virtual_card_balance FROM users WHERE id=$1", [user.id]);
     check("a payout request for the car earnings is raised; the $40 refund stays in the balance", req?.amount === "117.00" && Number(after.virtual_card_balance) === 40, JSON.stringify({ req, bal: after.virtual_card_balance }));
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM payout_requests WHERE driver_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM wallet_transactions WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});

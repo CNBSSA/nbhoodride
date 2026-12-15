@@ -6094,18 +6094,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const defaultFromStripe = await stripeService.retrieveCustomerDefaultPaymentMethodId(
         user.stripeCustomerId,
       );
-      // WO #11375 Gate 1: shown = consented = charged. Prefer the id we charge
-      // (`users.stripePaymentMethodId`) over Stripe's customer default when both exist.
-      const chargedPaymentMethodId =
-        (user.stripePaymentMethodId && stripeMethods.some((pm) => pm.id === user.stripePaymentMethodId)
+      // WO #11375 cure 2: rental shown = chargeable. The exact
+      // users.stripePaymentMethodId when it is on the list — never Stripe
+      // default/first. Profile / CardSetup keep defaultPaymentMethodId with
+      // the prior fallback so other doors are unchanged.
+      const chargeablePaymentMethodId =
+        user.stripePaymentMethodId && stripeMethods.some((pm) => pm.id === user.stripePaymentMethodId)
           ? user.stripePaymentMethodId
-          : null)
+          : null;
+      const defaultPaymentMethodId =
+        chargeablePaymentMethodId
         ?? (defaultFromStripe && stripeMethods.some((pm) => pm.id === defaultFromStripe)
           ? defaultFromStripe
           : null)
         ?? stripeMethods[0]?.id
         ?? null;
-      const defaultPaymentMethodId = chargedPaymentMethodId;
 
       const methods: SavedCardSummary[] = stripeMethods.map((pm) => {
         const card = pm.card;
@@ -6119,12 +6122,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
           isDefault: pm.id === defaultPaymentMethodId,
         };
       });
+      const chargeableCard = chargeablePaymentMethodId
+        ? methods.find((m) => m.id === chargeablePaymentMethodId) ?? null
+        : null;
 
       res.json({
         hasPaymentMethod: methods.length > 0 || !!user.stripePaymentMethodId,
         methods,
         defaultPaymentMethodId,
-        chargedPaymentMethodId,
+        /** Exact card rental will charge — null when unset or missing from Stripe list. */
+        chargeablePaymentMethodId,
+        chargeableCard,
+        /** @deprecated alias of chargeablePaymentMethodId (Gate 1 callers). */
+        chargedPaymentMethodId: chargeablePaymentMethodId,
       });
     } catch (error: any) {
       // Everything after the user lookup is a Stripe call: when Stripe is

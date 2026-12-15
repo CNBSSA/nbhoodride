@@ -21,8 +21,10 @@ export type RentalPaymentGate =
   | "ready"
   | "payments_unconfigured"
   | "card_setup_unavailable"
+  | "payments_outage"
   | "no_card"
-  | "expired_card";
+  | "expired_card"
+  | "no_chargeable_card";
 
 export type RentalRequestConsent = {
   accepted: true;
@@ -90,9 +92,8 @@ export function isCardExpired(expMonth: number, expYear: number, now: Date = new
 }
 
 /**
- * The card that will be charged: prefer the caller's preferred id
- * (`users.stripePaymentMethodId`) over Stripe's customer default, so the
- * masked line shown matches what collection charges.
+ * Profile / CardSetup: prefer the caller's preferred id, else Stripe default /
+ * first. Rental UI must NOT use this fallback — use chargeableSavedCard.
  */
 export function defaultSavedCard(methods: SavedCardSummary[], preferredId?: string | null): SavedCardSummary | null {
   if (!methods.length) return null;
@@ -101,6 +102,22 @@ export function defaultSavedCard(methods: SavedCardSummary[], preferredId?: stri
     if (preferred) return preferred;
   }
   return methods.find((m) => m.isDefault) ?? methods[0] ?? null;
+}
+
+/**
+ * Rental shown = chargeable (WO #11375 cure 2): only the exact preferred id
+ * when it is in the list. No Stripe-default / first-method fallback.
+ */
+export function chargeableSavedCard(
+  methods: SavedCardSummary[],
+  chargeablePaymentMethodId?: string | null,
+  chargeableCard?: SavedCardSummary | null,
+): SavedCardSummary | null {
+  if (chargeableCard && (!chargeablePaymentMethodId || chargeableCard.id === chargeablePaymentMethodId)) {
+    return chargeableCard;
+  }
+  if (!chargeablePaymentMethodId) return null;
+  return methods.find((m) => m.id === chargeablePaymentMethodId) ?? null;
 }
 
 export function rentalPaymentGate(input: {
@@ -134,6 +151,13 @@ export function rentalPaymentGate(input: {
     return {
       gate: "no_card",
       message: "Add a payment card first: the rental and the deposit go on your card at collection.",
+    };
+  }
+  // Methods exist but none is the exact chargeable id (preferred missing from list).
+  if (!input.card && input.hasCardOnFile) {
+    return {
+      gate: "no_chargeable_card",
+      message: "Choose a payment card in Payment Methods: the rental charges only the card marked for charges, not another card on the account.",
     };
   }
   if (input.card && isCardExpired(input.card.expMonth, input.card.expYear, input.now)) {
@@ -402,11 +426,14 @@ export function paymentRecoveryMessage(paymentStatus: string | null | undefined,
   const err = String(paymentError ?? "").trim();
   const status = String(paymentStatus ?? "");
   if (!err && status !== "failed") return null;
+  if (/saved card changed since you consented/i.test(err) || /Confirm the rental charge and deposit hold again/i.test(err)) {
+    return `${err} After you choose the card in Payment Methods, confirm it here so collection charges the card you agreed to.`;
+  }
   if (/Deposit hold declined/i.test(err)) {
-    return `${err} Update your card in Payment Methods, then ask PG Ride to try collection again. The rental charge may already be on the card; cancel for a refund of that charge if you are not collecting.`;
+    return `${err} Update your card in Payment Methods, confirm the new card on this rental if it changed, then ask PG Ride to try collection again. The rental charge may already be on the card; cancel for a refund of that charge if you are not collecting.`;
   }
   if (/Rental charge declined/i.test(err) || /could not be charged/i.test(err)) {
-    return `${err || "The rental could not be charged."} Update your card in Payment Methods, then ask PG Ride to try collection again. The car was not handed over.`;
+    return `${err || "The rental could not be charged."} Update your card in Payment Methods, confirm the new card on this rental if it changed, then ask PG Ride to try collection again. The car was not handed over.`;
   }
   if (/Settlement failed/i.test(err)) {
     return `${err} Update your card if needed; PG Ride retries the settlement from Admin. The car is already back.`;
@@ -415,6 +442,15 @@ export function paymentRecoveryMessage(paymentStatus: string | null | undefined,
     return `${err || "A payment step failed."} Update your card in Payment Methods if it has changed, then contact PG Ride.`;
   }
   return null;
+}
+
+/** True when My rentals should offer "Confirm card" (fresh consent) for this error. */
+export function needsFreshPaymentConsent(paymentError: string | null | undefined): boolean {
+  const err = String(paymentError ?? "");
+  return /saved card changed since you consented/i.test(err)
+    || /Confirm the rental charge and deposit hold again/i.test(err)
+    || /Rental charge declined/i.test(err)
+    || /Deposit hold declined/i.test(err);
 }
 
 /** Masked line for a saved card panel (brand · •••• 4242 · exp). */

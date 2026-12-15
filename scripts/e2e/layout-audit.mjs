@@ -482,6 +482,41 @@ if (engine === chromium) {
       check(`portal ${label}: audit ran`, false, String(e?.message ?? e).split("\n")[0]);
     } finally { await ctx.close(); }
   }
+
+  section("Rent a car: saved-card panel on Find a car (WO #11375)");
+  try {
+    const rentCtx = await browser.newContext({ viewport: VIEWPORT, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+    const rentPage = await rentCtx.newPage();
+    await loginAs(rentPage, server.base, FIXTURES.rider.email);
+    await rentPage.goto(server.base + "/rent", { waitUntil: "domcontentloaded" });
+    await rentPage.waitForSelector('[data-testid="rent-page"]', { timeout: 20000 });
+    check("rent page is on screen", (await rentPage.locator('[data-testid="rent-page"]').count()) === 1);
+    const firstRent = rentPage.locator('[data-testid^="button-rent-car-"]').first();
+    if (await firstRent.count()) {
+      await firstRent.scrollIntoViewIfNeeded();
+      await firstRent.tap({ timeout: 10000 }).catch(async () => firstRent.click({ force: true, timeout: 10000 }));
+      await rentPage.waitForSelector('[data-testid="rent-request-form"], [data-testid="rental-saved-card-panel"], [data-testid="rent-sign-in-prompt"], [data-testid="text-rent-quote-error"]', { timeout: 20000 });
+      await rentPage.waitForSelector('[data-testid="rental-saved-card-panel"]', { timeout: 20000 });
+      const panel = rentPage.locator('[data-testid="rental-saved-card-panel"]');
+      const box = await panel.boundingBox();
+      check("rental saved-card panel is on screen", !!box && box.y >= 0 && box.y < VIEWPORT.height, box ? `y=${Math.round(box.y)}` : "no box");
+      const gate = await panel.getAttribute("data-gate");
+      check("rental saved-card panel exposes a gate", !!gate, `gate=${gate}`);
+      const change = rentPage.locator('[data-testid="button-rental-change-card"]');
+      if (await change.count()) {
+        const cbox = await change.boundingBox();
+        check("rental change-card control is a tap target", !!cbox && cbox.height >= 32, cbox ? `h=${Math.round(cbox.height)}` : "no box");
+      }
+    } else {
+      check("rent page offers at least one car for the panel check", false, "no button-rent-car-*");
+    }
+    await rentPage.click('[data-testid="button-rent-tab-mine"]');
+    await rentPage.waitForSelector('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]', { timeout: 15000 });
+    check("My rentals tab opens from layout audit", true);
+    await rentCtx.close();
+  } catch (e) {
+    check("rent saved-card layout audit ran", false, String(e?.message ?? e).split("\n")[0]);
+  }
 }
 } finally { await browser.close(); stopServer(server); }
 

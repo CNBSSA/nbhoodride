@@ -1,22 +1,20 @@
 import { createServer } from "node:http";
-import { Session, check, section, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent, driverRentPaymentConsent } from "./harness.mjs";
+import { chromium } from "playwright";
+import { Session, check, section, startServer, stopServer, FIXTURES, PASSWORD, tinyPng, rentBookWithConsent, rentalPaymentConsent, driverRentPaymentConsent } from "./harness.mjs";
 
 /**
- * WO #11375 — rental saved Stripe card (Keith Gate 1 cure):
+ * WO #11375 — rental saved Stripe card (Keith Gate 1 cure 2):
  *
- *   Visibility / gates (API where harness allows; UI gates in unit tests):
- *   - masked card from /api/payment/methods; charged id preferred over Stripe default
- *   - secret absent → 503; setup-unavailable (no client key) with valid card still books
- *   - expired card refused server-side for renter + driver
+ *   FAIL CLOSED / SHOWN = CHARGEABLE / CONSENTED = CHARGED
+ *   - listing outage refuses request/collection (no empty last4/brand soft-fail)
+ *   - chargeablePaymentMethodId never falls back to Stripe default/first
+ *   - collection/settlement/driver charges use paymentConsent.paymentMethodId
  *
- *   Consent / identity:
- *   - consent recorded with server last4/brand/paymentMethodId/timestamp (client never trusted)
- *   - collectionConsent is a desk record (not labelled renter consent)
+ *   UI (Chromium via existing Playwright harness):
+ *   - masked card; gates; consent reset; card-setup return draft; My rentals recovery
  *
  *   Money (independent figures to the cent; Stripe stub specimens only):
- *   - charge + hold; decline + retry no double charge; clean release (cancel, not refund)
- *   - partial capture; beyond-deposit charge; refund amount on cancel after deposit decline
- *   - failed settlement retry; complete driver first-week charge path
+ *   - exact failed settlement state then retry cents + money-once
  */
 
 function round2(n) { return Math.round(n * 100) / 100; }
@@ -43,6 +41,9 @@ async function stripeStub() {
     declinePurpose: null,
     expired: false,
     dualCards: false,
+    outageList: false,
+    /** When set, list returns only this PM id (for changed-card specimens). */
+    onlyPmId: null,
     creates: [], refunds: [], cancels: [], captures: [],
   };
   let n = 0;
@@ -102,12 +103,27 @@ async function stripeStub() {
     }
     if (req.method === "GET" && url.pathname === "/v1/payment_methods") {
       const customer = url.searchParams.get("customer");
+      if (state.outageList) {
+        return send(res, 500, { error: { type: "api_error", message: "Stripe outage specimen" } });
+      }
       if (state.expired) {
         return send(res, 200, {
           object: "list",
           data: [{
             id: "pm_e2e_expired", object: "payment_method", type: "card", customer,
             card: { brand: "visa", last4: "0000", exp_month: 1, exp_year: 2020 },
+          }],
+          has_more: false,
+        });
+      }
+      if (state.onlyPmId) {
+        const last4 = state.onlyPmId === "pm_e2e_rent75_b" ? "5555" : "4242";
+        const brand = state.onlyPmId === "pm_e2e_rent75_b" ? "mastercard" : "visa";
+        return send(res, 200, {
+          object: "list",
+          data: [{
+            id: state.onlyPmId, object: "payment_method", type: "card", customer,
+            card: { brand, last4, exp_month: 12, exp_year: 2030 },
           }],
           has_more: false,
         });
@@ -182,6 +198,9 @@ export async function run({ base, db }) {
     STRIPE_API_BASE_FOR_TESTS: stub.url,
     RENTAL_ENABLED: "true",
     VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake",
+    // Plain http://127.0.0.1 Chromium/WebKit need non-Secure session cookies
+    // (same as layout-audit / every-button).
+    E2E_INSECURE_COOKIES: "1",
   });
   const a = new Session(srv.base); await a.login(FIXTURES.admin.email);
   const r = new Session(srv.base); await r.login(FIXTURES.rider.email);
@@ -241,16 +260,41 @@ export async function run({ base, db }) {
     });
     await a.req("POST", `/api/admin/rental/renters/${FIXTURES.rider.id}/record`, { result: "cleared" });
 
-    section("Charged card identity preferred over Stripe customer default");
+    section("Shown = chargeable: exact preferred id; no Stripe default/first fallback");
     stub.state.dualCards = true;
     const methodsDual = await r.req("GET", "/api/payment/methods");
-    check("methods prefer users.stripePaymentMethodId over Stripe default",
+    check("chargeablePaymentMethodId is users.stripePaymentMethodId (not Stripe default)",
       methodsDual.status === 200
-      && methodsDual.json?.chargedPaymentMethodId === "pm_e2e_rent75"
+      && methodsDual.json?.chargeablePaymentMethodId === "pm_e2e_rent75"
+      && methodsDual.json?.chargeableCard?.last4 === "4242"
       && methodsDual.json?.defaultPaymentMethodId === "pm_e2e_rent75"
       && methodsDual.json?.methods?.find((m) => m.id === "pm_e2e_rent75")?.last4 === "4242",
       JSON.stringify(methodsDual.json));
     stub.state.dualCards = false;
+
+    // Preferred unset: methods list still has cards; rental chargeable must be null.
+    await db.query("UPDATE users SET stripe_payment_method_id=NULL WHERE id=$1", [FIXTURES.rider.id]);
+    stub.state.dualCards = true;
+    const methodsNoPref = await r.req("GET", "/api/payment/methods");
+    check("preferred unset → chargeablePaymentMethodId null (no default/first fallback)",
+      methodsNoPref.status === 200
+      && methodsNoPref.json?.chargeablePaymentMethodId === null
+      && methodsNoPref.json?.chargeableCard === null
+      && (methodsNoPref.json?.methods?.length ?? 0) >= 1
+      && methodsNoPref.json?.defaultPaymentMethodId === "pm_stripe_default",
+      JSON.stringify(methodsNoPref.json));
+    stub.state.dualCards = false;
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.rider.id]);
+
+    section("FAIL CLOSED: Stripe listing outage refuses request (no empty last4 soft-fail)");
+    stub.state.outageList = true;
+    const outageBook = await rentBookWithConsent(r, {
+      carId, startsAt: inDays(2), endsAt: inDays(3), licenceNumber: "M123456789", licenceImageUrl: await upload(r),
+    });
+    check("outage refuses request with temporary-unavailable 503",
+      outageBook.status === 503 && /temporarily unavailable/i.test(outageBook.json?.message ?? ""),
+      JSON.stringify(outageBook.json));
+    stub.state.outageList = false;
 
     section("No card / expired / wrong consent / recorded consent with server stamp");
     const from = inDays(3), to = new Date(new Date(from).getTime() + 50 * 3600_000).toISOString();
@@ -410,35 +454,59 @@ export async function run({ base, db }) {
       extrasCharge.length === 1 && extrasCharge[0].pi.amount === Math.round(expectedBd.beyondDeposit * 100),
       JSON.stringify(extrasCharge.map((c) => [c.pi.amount, c.outcome])));
 
-    section("Failed settlement retry (beyond-deposit decline then succeed)");
+    section("Failed settlement: exact failed state, then retry exact cents + money-once");
     const fromFs = inDays(60), toFs = inDays(61);
     const bFs = await rentBookWithConsent(r, { carId, startsAt: fromFs, endsAt: toFs, licenceNumber: "M123456789", licenceImageUrl: await upload(r) });
     const idFs = bFs.json?.id;
+    const daysFs = bFs.json?.days ?? 1;
     await a.req("POST", `/api/admin/rental/bookings/${idFs}/confirm`);
     await a.req("POST", `/api/admin/rental/bookings/${idFs}/collect`, { odometer: 60000, photos: handPhotos });
+    const damageFs = 200;
+    const expectedFs = expectSettlement({
+      milesAllowed: 100 * daysFs, extraMileFee: 0.5, lateHourFee: 12, deposit: 150,
+      milesDriven: 50, lateHours: 0, damage: damageFs,
+    });
+    check("failed-settlement specimen expects beyond-deposit to the cent", expectedFs.beyondDeposit === 50, JSON.stringify(expectedFs));
+    const extrasBeforeFs = stub.charged(idFs, "rental_extras").length;
     stub.state.declinePurpose = "rental_extras";
     const backFs = await a.req("POST", `/api/admin/rental/bookings/${idFs}/return`, {
-      odometer: 60050, photos: handPhotos, damageAmount: 200, damageNote: "TEST settlement fail — specimen only",
+      odometer: 60050, photos: handPhotos, damageAmount: damageFs, damageNote: "TEST settlement fail — specimen only",
     });
     stub.state.declinePurpose = null;
-    const statusFs = backFs.json?.status;
-    check("return recorded even when beyond-deposit charge declines",
-      backFs.status === 200 && (statusFs === "returned" || statusFs === "closed" || !!backFs.json?.paymentError || statusFs === "collected"),
-      JSON.stringify({ status: statusFs, err: backFs.json?.paymentError, settle: backFs.json?.settlement }));
-    if (statusFs === "returned" || backFs.json?.paymentError) {
-      const retry = await a.req("POST", `/api/admin/rental/bookings/${idFs}/settle`);
-      check("settle retry closes after beyond-deposit succeeds",
-        retry.status === 200 && (retry.json?.status === "closed" || retry.json?.settlement?.beyondDeposit > 0),
-        JSON.stringify({ status: retry.json?.status, settle: retry.json?.settlement, err: retry.json?.paymentError }));
-    } else {
-      check("settle path completed on first return (no retry needed)", statusFs === "closed", statusFs);
-    }
+    check("failed settlement leaves status=returned, paymentStatus=failed, Settlement failed…",
+      backFs.status === 200
+      && backFs.json?.status === "returned"
+      && backFs.json?.paymentStatus === "failed"
+      && /Settlement failed/i.test(backFs.json?.paymentError ?? "")
+      && backFs.json?.settlement?.beyondDeposit === expectedFs.beyondDeposit
+      && backFs.json?.settlement?.fromDeposit === expectedFs.fromDeposit
+      && backFs.json?.settlement?.extrasTotal === expectedFs.extrasTotal
+      && stub.charged(idFs, "rental_extras").length === extrasBeforeFs,
+      JSON.stringify({ status: backFs.json?.status, ps: backFs.json?.paymentStatus, err: backFs.json?.paymentError, settle: backFs.json?.settlement }));
+    const retry = await a.req("POST", `/api/admin/rental/bookings/${idFs}/settle`);
+    const extrasFs = stub.charged(idFs, "rental_extras");
+    check("settle retry closes once with beyond-deposit exact cents and money-once",
+      retry.status === 200
+      && retry.json?.status === "closed"
+      && retry.json?.paymentStatus === "settled"
+      && retry.json?.settlement?.beyondDeposit === expectedFs.beyondDeposit
+      && extrasFs.length === extrasBeforeFs + 1
+      && extrasFs[extrasFs.length - 1].pi.amount === Math.round(expectedFs.beyondDeposit * 100),
+      JSON.stringify({ status: retry.json?.status, settle: retry.json?.settlement, extras: extrasFs.map((c) => c.pi.amount) }));
+    const retry2 = await a.req("POST", `/api/admin/rental/bookings/${idFs}/settle`);
+    check("second settle does not charge beyond-deposit again",
+      retry2.status === 200
+      && retry2.json?.status === "closed"
+      && stub.charged(idFs, "rental_extras").length === extrasBeforeFs + 1,
+      `${retry2.json?.status} extras=${stub.charged(idFs, "rental_extras").length}`);
 
     section("Charged rental then deposit-hold decline: cancel refunds the charge to the cent");
-    const from3 = inDays(20), to3 = inDays(21);
+    // Independent specimen: 50 hours → 3 days × $45 = $135.00 (not derived from server after the fact).
+    const from3 = inDays(20), to3 = new Date(new Date(from3).getTime() + 50 * 3600_000).toISOString();
+    const expectedRentalCents3 = 13500;
     const b3 = await rentBookWithConsent(r, { carId, startsAt: from3, endsAt: to3, licenceNumber: "M123456789", licenceImageUrl: await upload(r) });
     const id3 = b3.json?.id;
-    const rentalTotal3 = Number(b3.json?.rentalTotal ?? b3.json?.paymentConsent?.rentalTotal);
+    check("refund specimen booked at independent $135.00", Number(b3.json?.rentalTotal) === 135, JSON.stringify(b3.json?.rentalTotal));
     await a.req("POST", `/api/admin/rental/bookings/${id3}/confirm`);
     const refundsBefore = stub.state.refunds.length;
     stub.state.declineAfterSucceedsForBooking = id3;
@@ -451,16 +519,16 @@ export async function run({ base, db }) {
     check("My rentals shows deposit-hold decline for recovery", /Deposit hold declined/.test(halfRow?.paymentError ?? ""), halfRow?.paymentError);
     check("exactly one rental charge and no successful deposit hold", stub.charged(id3, "rental_rental").length === 1 && stub.charged(id3, "rental_deposit").length === 0,
       JSON.stringify(stub.state.creates.filter((c) => c.pi.metadata?.rentalBookingId === id3).map((c) => [c.pi.metadata.type, c.outcome])));
+    check("captured rental charge was $135.00 to the cent", stub.charged(id3, "rental_rental")[0]?.pi.amount === expectedRentalCents3);
     const cancelled = await r.req("POST", `/api/rent/bookings/${id3}/cancel`, { reason: "TEST specimen — card declined on deposit" });
     const refund = stub.state.refunds[stub.state.refunds.length - 1];
-    const expectedRefundCents = Math.round(Number(rentalTotal3) * 100);
     check("cancel after partial collection money refunds the captured rental charge", cancelled.status === 200 && (cancelled.json?.paymentStatus === "refunded" || cancelled.json?.status === "cancelled"),
       JSON.stringify({ st: cancelled.json?.status, ps: cancelled.json?.paymentStatus, refunds: stub.state.refunds.slice(refundsBefore) }));
-    check("refund amount equals the captured rental charge to the cent",
+    check("refund amount equals independent $135.00 captured rental (not server-derived)",
       stub.state.refunds.length === refundsBefore + 1
       && refund?.payment_intent === stub.charged(id3, "rental_rental")[0]?.pi.id
-      && refund?.amount === expectedRefundCents,
-      JSON.stringify({ refund, expectedRefundCents, rentalTotal3 }));
+      && refund?.amount === expectedRentalCents3,
+      JSON.stringify({ refund, expectedRentalCents3 }));
 
     check("first booking's deposit hold was released via cancel, never refunded",
       stub.state.refunds.every((rf) => rf.payment_intent !== stub.charged(bookingId, "rental_deposit")[0]?.pi.id),
@@ -510,9 +578,22 @@ export async function run({ base, db }) {
 
     section("Expired card refused for driver request");
     if (aId) {
-      await a.req("POST", `/api/admin/rental/assignments/${aId}/take-back`, { odometer: 70100, photos: handPhotos }).catch(() => {});
+      const took = await a.req("POST", `/api/admin/rental/assignments/${aId}/take-back`, { odometer: 70100, photos: handPhotos });
+      if (took.status !== 200) {
+        // Ensure the fleet car is free for later public-rental legs even if take-back refuses.
+        await db.query(
+          "UPDATE driver_car_assignments SET status='returned', updated_at=NOW() WHERE id=$1 AND status IN ('requested','assigned','active')",
+          [aId],
+        ).catch(() => {});
+        await db.query("UPDATE rental_cars SET status='listed' WHERE id=$1", [carId]).catch(() => {});
+      }
       await d.req("POST", "/api/driver/fleet-car/cancel").catch(() => {});
     }
+    // Hard guarantee: no open assignment still holds this car before public rental resumes.
+    await db.query(
+      "UPDATE driver_car_assignments SET status='cancelled', cancel_reason='TEST cleanup before public rental' WHERE car_id=$1 AND status IN ('requested','assigned','active')",
+      [carId],
+    ).catch(() => {});
     await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_expired' WHERE id=$1", [FIXTURES.driver.id]);
     stub.state.expired = true;
     const expiredDriver = await d.req("POST", "/api/driver/fleet-car/request", {
@@ -522,6 +603,182 @@ export async function run({ base, db }) {
     check("driver expired card refused server-side", expiredDriver.status === 400 && /expired/i.test(expiredDriver.json?.message ?? ""), JSON.stringify(expiredDriver.json));
     stub.state.expired = false;
     await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
+
+    section("CONSENTED = CHARGED: changed card before collection refuses until fresh consent");
+    // Stay inside MAX_BOOK_AHEAD_DAYS (90); avoid windows used above (3,10–12,20,40,50,60,70).
+    const fromCc = inDays(75), toCc = inDays(76);
+    const bCc = await rentBookWithConsent(r, { carId, startsAt: fromCc, endsAt: toCc, licenceNumber: "M123456789", licenceImageUrl: await upload(r) });
+    const idCc = bCc.json?.id;
+    check("changed-card specimen requested with pm_e2e_rent75", bCc.status === 200 && bCc.json?.paymentConsent?.paymentMethodId === "pm_e2e_rent75", JSON.stringify(bCc.json?.paymentConsent));
+    await a.req("POST", `/api/admin/rental/bookings/${idCc}/confirm`);
+    // Preferred card changed; consented card removed from Stripe list → refuse.
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75_b' WHERE id=$1", [FIXTURES.rider.id]);
+    stub.state.onlyPmId = "pm_e2e_rent75_b";
+    const collectCc = await a.req("POST", `/api/admin/rental/bookings/${idCc}/collect`, { odometer: 80000, photos: handPhotos });
+    check("collection refuses when consented card is gone (fresh consent needed)",
+      collectCc.status === 409 && /saved card changed since you consented|Confirm the rental charge/i.test(collectCc.json?.message ?? ""),
+      JSON.stringify(collectCc.json));
+    const mineCc = ((await r.req("GET", "/api/rent/bookings")).json ?? []).find((b) => b.id === idCc);
+    check("My rentals surfaces consent-mismatch for recovery", /saved card changed|Confirm the rental charge/i.test(mineCc?.paymentError ?? ""), mineCc?.paymentError);
+    // Fresh consent for the replacement card.
+    const refreshed = await r.req("POST", `/api/rent/bookings/${idCc}/payment-consent`, {
+      paymentConsent: rentalPaymentConsent({ rentalTotal: Number(bCc.json.rentalTotal), deposit: Number(bCc.json.deposit), youngRenterFee: Number(bCc.json.youngRenterFee ?? 0) }),
+    });
+    check("fresh consent stamps the replacement card",
+      refreshed.status === 200
+      && refreshed.json?.paymentConsent?.paymentMethodId === "pm_e2e_rent75_b"
+      && refreshed.json?.paymentConsent?.cardLast4 === "5555",
+      JSON.stringify(refreshed.json?.paymentConsent ?? refreshed.json));
+    const collectOk = await a.req("POST", `/api/admin/rental/bookings/${idCc}/collect`, { odometer: 80000, photos: handPhotos });
+    check("collection succeeds after fresh consent for replacement card",
+      collectOk.status === 200 && collectOk.json?.status === "collected"
+      && stub.charged(idCc, "rental_rental").length === 1,
+      JSON.stringify({ status: collectOk.status, body: collectOk.json?.message ?? collectOk.json?.status }));
+    // Settlement beyond-deposit: change card again → refuse.
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.rider.id]);
+    stub.state.onlyPmId = "pm_e2e_rent75";
+    const backCc = await a.req("POST", `/api/admin/rental/bookings/${idCc}/return`, {
+      odometer: 80050, photos: handPhotos, damageAmount: 200, damageNote: "TEST changed card at settlement — specimen",
+    });
+    check("settlement beyond-deposit refuses when consented card is gone",
+      backCc.status === 200
+      && backCc.json?.status === "returned"
+      && backCc.json?.paymentStatus === "failed"
+      && /saved card changed|Confirm the rental charge|temporarily unavailable/i.test(backCc.json?.paymentError ?? ""),
+      JSON.stringify({ status: backCc.json?.status, err: backCc.json?.paymentError }));
+    // Close the returned booking so it no longer HOLDS_THE_CAR across now→driver-start
+    // (hand-over refuses "booked before this driver's start" while returned). The
+    // refuse assertion above already proved consented≠charged; this is cleanup only.
+    await db.query(
+      "UPDATE rental_bookings SET status='closed', payment_status='failed', updated_at=NOW() WHERE id=$1 AND status='returned'",
+      [idCc],
+    );
+    stub.state.onlyPmId = null;
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.rider.id]);
+
+    section("Driver changed card before hand-over refuses until fresh consent");
+    await d.req("POST", "/api/driver/fleet-car/cancel").catch(() => {});
+    await db.query("UPDATE driver_car_assignments SET status='cancelled', cancel_reason='TEST cleanup' WHERE driver_user_id=$1 AND status IN ('requested','assigned','active')", [FIXTURES.driver.id]).catch(() => {});
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
+    stub.state.onlyPmId = "pm_e2e_rent75";
+    const askedCc = await d.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(82), weeks: 1,
+      paymentConsent: driverRentPaymentConsent(260, 1, false),
+    });
+    const aIdCc = askedCc.json?.id;
+    if (aIdCc) assignmentIds.push(aIdCc);
+    check("driver request for changed-card leg", askedCc.status === 200 && askedCc.json?.paymentConsent?.paymentMethodId === "pm_e2e_rent75", JSON.stringify(askedCc.json?.message ?? askedCc.json?.paymentConsent));
+    if (askedCc.status === 200 && aIdCc) {
+      await a.req("POST", `/api/admin/rental/assignments/${aIdCc}/assign`);
+      await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75_b' WHERE id=$1", [FIXTURES.driver.id]);
+      stub.state.onlyPmId = "pm_e2e_rent75_b";
+      const handCc = await a.req("POST", `/api/admin/rental/assignments/${aIdCc}/handover`, { odometer: 90000, photos: handPhotos });
+      check("driver hand-over refuses when consented card is gone",
+        handCc.status === 402 || handCc.status === 409,
+        JSON.stringify({ status: handCc.status, msg: handCc.json?.message }));
+      check("refusal names fresh consent / card change",
+        /saved card changed since you consented|Confirm the weekly rent|could not be charged/i.test(handCc.json?.message ?? ""),
+        handCc.json?.message);
+      const refreshedD = await d.req("POST", "/api/driver/fleet-car/payment-consent", {
+        paymentConsent: driverRentPaymentConsent(260, 1, false),
+      });
+      check("driver fresh consent stamps replacement card",
+        refreshedD.status === 200 && refreshedD.json?.paymentConsent?.paymentMethodId === "pm_e2e_rent75_b",
+        JSON.stringify(refreshedD.json?.paymentConsent ?? refreshedD.json));
+      const handOk = await a.req("POST", `/api/admin/rental/assignments/${aIdCc}/handover`, { odometer: 90000, photos: handPhotos });
+      check("driver hand-over succeeds after fresh consent",
+        handOk.status === 200 && handOk.json?.status === "active",
+        JSON.stringify({ status: handOk.status, body: handOk.json?.message ?? handOk.json?.status }));
+      await a.req("POST", `/api/admin/rental/assignments/${aIdCc}/take-back`, { odometer: 90100, photos: handPhotos }).catch(() => {});
+    }
+    stub.state.onlyPmId = null;
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
+
+    section("Chromium UI: masked card, gates, consent, My rentals recovery");
+    // Car must be free of driver assignments and preferred card restored for the panel.
+    await db.query(
+      "UPDATE driver_car_assignments SET status='cancelled', cancel_reason='TEST cleanup before UI' WHERE car_id=$1 AND status IN ('requested','assigned','active')",
+      [carId],
+    ).catch(() => {});
+    await db.query("UPDATE users SET stripe_customer_id='cus_e2e_rent75', stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.rider.id]);
+    stub.state.onlyPmId = null;
+    stub.state.dualCards = false;
+    stub.state.outageList = false;
+    const executablePath = process.env.PW_CHROMIUM_PATH || undefined;
+    let browser;
+    try {
+      browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), args: ["--no-sandbox", "--no-proxy-server"] });
+      const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      const page = await ctx.newPage();
+      await page.goto(srv.base + "/login", { waitUntil: "domcontentloaded" });
+      const loginStatus = await page.evaluate(async ({ email, password }) => {
+        await fetch("/api/csrf", { credentials: "include" });
+        const t = document.cookie.split("; ").find((c) => c.startsWith("csrf_token="))?.split("=")[1] ?? "";
+        return (await fetch("/api/auth/email-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": decodeURIComponent(t) },
+          body: JSON.stringify({ email, password }),
+          credentials: "include",
+        })).status;
+      }, { email: FIXTURES.rider.email, password: PASSWORD });
+      check("UI rider login", loginStatus === 200, String(loginStatus));
+      // Wait until the session answers (layout-audit pattern) — login 200 alone
+      // is not enough for the next page load to count as signed in.
+      const live = await page.evaluate(async () => {
+        for (let i = 0; i < 40; i++) {
+          const r = await fetch("/api/auth/user", { credentials: "include" }).catch(() => null);
+          if (r && r.status === 200) return i;
+          await new Promise((res) => setTimeout(res, 250));
+        }
+        return -1;
+      });
+      check("UI session is live for /api/auth/user", live >= 0, `live=${live}`);
+      // Free window inside 90 days that does not overlap journey specimens.
+      const uiFrom = inDays(45);
+      const uiTo = inDays(46);
+      const uiFromLocal = new Date(new Date(uiFrom).getTime() - new Date(uiFrom).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      const uiToLocal = new Date(new Date(uiTo).getTime() - new Date(uiTo).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      await page.goto(`${srv.base}/rent?from=${encodeURIComponent(uiFromLocal)}&to=${encodeURIComponent(uiToLocal)}&car=${encodeURIComponent(carId)}`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="rent-page"]', { timeout: 20000 });
+      check("UI rent page loads", await page.locator('[data-testid="rent-page"]').count() > 0);
+      // Open the request form (URL ?car= may already open it; click if the button is still there).
+      const rentBtn = page.locator(`[data-testid="button-rent-car-${carId}"]`).first();
+      if (await rentBtn.count()) await rentBtn.click();
+      await page.waitForSelector('[data-testid="rent-request-form"], [data-testid="rental-saved-card-panel"], [data-testid="text-rent-quote-error"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="rental-saved-card-panel"]', { timeout: 20000 });
+      const gate = await page.locator('[data-testid="rental-saved-card-panel"]').getAttribute("data-gate");
+      const masked = await page.locator('[data-testid="text-rental-saved-card"]').innerText().catch(() => "");
+      check("UI shows ready gate with masked card", gate === "ready" && /4242/.test(masked), `gate=${gate} masked=${masked}`);
+      const consentBox = page.locator('[data-testid="checkbox-rent-payment-consent"]');
+      if (await consentBox.count()) {
+        await consentBox.check();
+        check("UI consent checkbox can be ticked", await consentBox.isChecked());
+      } else {
+        check("UI consent checkbox present", false, "checkbox-rent-payment-consent missing");
+      }
+      await page.click('[data-testid="button-rent-tab-mine"]');
+      await page.waitForSelector('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]', { timeout: 15000 });
+      check("UI My rentals tab opens", true);
+      // Outage gate via route mock on methods — install BEFORE reopening Find so
+      // React Query cannot serve a cached ready card for the panel.
+      await page.route("**/api/payment/methods", (route) => route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ message: "Payments are temporarily unavailable. Please try again in a few minutes." }),
+      }));
+      await page.goto(`${srv.base}/rent?from=${encodeURIComponent(uiFromLocal)}&to=${encodeURIComponent(uiToLocal)}&car=${encodeURIComponent(carId)}`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="rent-page"]', { timeout: 20000 });
+      const rentBtn2 = page.locator(`[data-testid="button-rent-car-${carId}"]`).first();
+      if (await rentBtn2.count()) await rentBtn2.click();
+      await page.waitForSelector('[data-testid="rental-saved-card-panel"]', { timeout: 20000 });
+      const outageGate = await page.locator('[data-testid="rental-saved-card-panel"]').getAttribute("data-gate");
+      check("UI outage gate is payments_outage", outageGate === "payments_outage", `gate=${outageGate}`);
+      await ctx.close();
+    } catch (e) {
+      check("Chromium rental UI audit ran", false, String(e?.message ?? e).split("\n")[0]);
+    } finally {
+      await browser?.close().catch(() => {});
+    }
   } finally {
     await stopServer(srv);
     await stub.close();

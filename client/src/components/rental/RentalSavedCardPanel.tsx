@@ -1,8 +1,11 @@
 /**
  * Saved Stripe card panel for rental request doors (WO #11375).
- * Shows the masked card from /api/payment/methods, pre-submit gates
- * (payments unconfigured / no card / expired / setup unavailable), and a
+ * Shows the masked chargeable card from /api/payment/methods, pre-submit gates
+ * (payments unconfigured / no card / expired / setup unavailable / outage), and a
  * link to add or change a card that returns to the rental with dates intact.
+ *
+ * Cure 2: rental never falls back to Stripe default/first — only
+ * chargeablePaymentMethodId / chargeableCard.
  */
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
@@ -10,7 +13,7 @@ import { AlertCircle, CreditCard, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStripeConfig } from "@/hooks/useStripeConfig";
 import {
-  defaultSavedCard,
+  chargeableSavedCard,
   rentalPaymentGate,
   savedCardCaption,
   type RentalPaymentGate,
@@ -21,6 +24,9 @@ interface PaymentMethodsResponse {
   hasPaymentMethod: boolean;
   methods: SavedCardSummary[];
   defaultPaymentMethodId: string | null;
+  chargeablePaymentMethodId?: string | null;
+  chargeableCard?: SavedCardSummary | null;
+  chargedPaymentMethodId?: string | null;
 }
 
 export function useRentalSavedCard() {
@@ -30,13 +36,13 @@ export function useRentalSavedCard() {
     retry: false,
   });
   const methods = paymentMethods?.methods ?? [];
-  // Prefer the charged id (users.stripePaymentMethodId) so shown = charged.
-  const preferredId =
-    (paymentMethods as { chargedPaymentMethodId?: string | null } | undefined)?.chargedPaymentMethodId
-    ?? paymentMethods?.defaultPaymentMethodId
+  // Shown = chargeable: exact preferred id only — never Stripe default/first.
+  const chargeableId =
+    paymentMethods?.chargeablePaymentMethodId
+    ?? paymentMethods?.chargedPaymentMethodId
     ?? null;
-  const card = defaultSavedCard(methods, preferredId);
-  const hasCardOnFile = !!(paymentMethods?.hasPaymentMethod || card);
+  const card = chargeableSavedCard(methods, chargeableId, paymentMethods?.chargeableCard ?? null);
+  const hasCardOnFile = !!(paymentMethods?.hasPaymentMethod || card || chargeableId);
   const stripeEnabled = !!stripeConfig?.enabled;
   const cardOnFileEnabled = !!stripeConfig?.cardOnFileEnabled;
   const { gate, message } = rentalPaymentGate({
@@ -47,7 +53,7 @@ export function useRentalSavedCard() {
   });
   return {
     card,
-    gate: (isError ? "card_setup_unavailable" : gate) as RentalPaymentGate,
+    gate: (isError ? "payments_outage" : gate) as RentalPaymentGate,
     message: isError
       ? ((error as Error)?.message || "Payments are temporarily unavailable. Try again in a few minutes.")
       : message,
@@ -74,7 +80,7 @@ export function RentalSavedCardPanel({
   const setupHref = cardSetupReturnHref(returnTo);
   const changeLabel = card ? "Change card" : "Add a card";
   // Add/change needs the publishable-key path; a usable saved card can still request.
-  const setupBlocked = !cardOnFileEnabled || gate === "card_setup_unavailable";
+  const setupBlocked = !cardOnFileEnabled || gate === "card_setup_unavailable" || gate === "payments_outage";
 
   if (isLoading) {
     return (
@@ -125,7 +131,7 @@ export function RentalSavedCardPanel({
             data-testid="button-rental-change-card"
             disabled
           >
-            Card setup unavailable
+            {gate === "payments_outage" ? "Payments temporarily unavailable" : "Card setup unavailable"}
           </Button>
         ) : (
           <Link href={setupHref}>

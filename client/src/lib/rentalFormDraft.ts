@@ -22,6 +22,8 @@ export type FleetRequestDraft = {
   weeks: string;
   fromEarnings: boolean;
   open: boolean;
+  /** Car ticked before card-setup so return restores the same Ask (WO #11375 cure 2). */
+  carId?: string;
   savedAt: number;
 };
 

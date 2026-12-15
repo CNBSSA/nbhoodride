@@ -52,7 +52,11 @@ export function DriverFleetCarCard() {
   const [weeks, setWeeks] = useState(draft?.weeks || "1");
   const [fromEarnings, setFromEarnings] = useState(!!draft?.fromEarnings);
   // Per-car consent — ticking one car must not enable Ask on another.
-  const [consentByCar, setConsentByCar] = useState<Record<string, boolean>>({});
+  // Restore car ticked before card-setup (cure 2).
+  const [consentByCar, setConsentByCar] = useState<Record<string, boolean>>(
+    () => (draft?.carId ? { [draft.carId]: true } : {}),
+  );
+  const [draftCarId, setDraftCarId] = useState<string | undefined>(draft?.carId);
   const { card, gate } = useRentalSavedCard();
   const { data: mine, isLoading } = useQuery<MyCar | null>({ queryKey: ["/api/driver/fleet-car"] });
   const fromIso = from ? new Date(from).toISOString() : "";
@@ -64,10 +68,11 @@ export function DriverFleetCarCard() {
   // Reset every car's consent when weeks / earnings / start / card change.
   useEffect(() => {
     setConsentByCar({});
+    setDraftCarId(undefined);
   }, [weeks, fromEarnings, from, card?.id, card?.last4]);
   useEffect(() => {
-    saveFleetRequestDraft({ from, weeks, fromEarnings, open });
-  }, [from, weeks, fromEarnings, open]);
+    saveFleetRequestDraft({ from, weeks, fromEarnings, open, carId: draftCarId });
+  }, [from, weeks, fromEarnings, open, draftCarId]);
   const ask = useMutation({
     mutationFn: async (carId: string) => {
       const chosen = offer?.cars.find((c) => c.id === carId);
@@ -192,7 +197,11 @@ export function DriverFleetCarCard() {
                       type="checkbox"
                       className="mt-0.5"
                       checked={consented}
-                      onChange={(e) => setConsentByCar((prev) => ({ ...prev, [c.id]: e.target.checked }))}
+                      onChange={(e) => {
+                        const on = e.target.checked;
+                        setConsentByCar((prev) => ({ ...prev, [c.id]: on }));
+                        setDraftCarId(on ? c.id : undefined);
+                      }}
                       data-testid={`checkbox-fleet-payment-consent-${c.id}`}
                     />
                     <span data-testid={`text-fleet-payment-consent-${c.id}`}>{consentLabel}</span>

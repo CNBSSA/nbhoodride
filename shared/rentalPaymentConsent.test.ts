@@ -65,6 +65,22 @@ describe("defaultSavedCard prefers the charged id", () => {
   });
 });
 
+describe("chargeableSavedCard — rental shown = chargeable (no fallback)", () => {
+  const a = { id: "pm_a", brand: "visa", last4: "1111", expMonth: 1, expYear: 2030, isDefault: true };
+  const b = { id: "pm_b", brand: "mastercard", last4: "4242", expMonth: 12, expYear: 2030, isDefault: false };
+  it("returns only the exact chargeable id", async () => {
+    const { chargeableSavedCard } = await import("./rentalPaymentConsent");
+    expect(chargeableSavedCard([a, b], "pm_b")?.id).toBe("pm_b");
+    expect(chargeableSavedCard([a, b], null)).toBeNull();
+    expect(chargeableSavedCard([a, b], "pm_missing")).toBeNull();
+  });
+  it("gates no_chargeable_card when methods exist but chargeable is null", () => {
+    expect(rentalPaymentGate({
+      stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: true, card: null,
+    }).gate).toBe("no_chargeable_card");
+  });
+});
+
 describe("request consent — exact figures to the cent", () => {
   const quote = { rentalTotal: 135, deposit: 150, youngRenterFee: 0 };
   it("builds consent naming the quote amounts", () => {

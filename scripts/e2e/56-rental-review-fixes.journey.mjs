@@ -87,6 +87,25 @@ async function stripeStub() {
       const data = [...intents.values()].filter((p) => p.customer === customer).sort((a, b) => b.created - a.created);
       return send(res, 200, { object: "list", data, has_more: false, url: "/v1/payment_intents" });
     }
+    // WO #11375 cure 2: list cards so chargedCardIdentity can fail closed.
+    if (req.method === "GET" && url.pathname === "/v1/payment_methods") {
+      const customer = url.searchParams.get("customer");
+      const ids = ["pm_e2e", "pm_e2e_rent", "pm_e2e_fleet", "pm_e2e_56", "pm_e2e_own", "pm_e2e_drv"];
+      return send(res, 200, {
+        object: "list",
+        data: ids.map((id) => ({
+          id, object: "payment_method", type: "card", customer,
+          card: { brand: "visa", last4: "4242", exp_month: 12, exp_year: 2030 },
+        })),
+        has_more: false,
+      });
+    }
+    if (req.method === "GET" && /^\/v1\/customers\//.test(url.pathname)) {
+      return send(res, 200, {
+        id: url.pathname.split("/").pop(), object: "customer",
+        invoice_settings: { default_payment_method: "pm_e2e" },
+      });
+    }
     const one = /^\/v1\/payment_intents\/([\w]+)(?:\/(capture|cancel))?$/.exec(url.pathname);
     if (one) {
       const pi = intents.get(one[1]);

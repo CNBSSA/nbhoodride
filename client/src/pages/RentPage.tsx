@@ -28,6 +28,7 @@ import { BRAND } from "@shared/branding";
 import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, money, type RentalBookingStatus } from "@shared/rental";
 import {
   buildRequestConsent,
+  needsFreshPaymentConsent,
   paymentRecoveryMessage,
   requestConsentText,
   renterSettlementLine,
@@ -40,6 +41,7 @@ interface PublicCar {
 }
 interface MyRental {
   id: string; status: RentalBookingStatus; startsAt: string; endsAt: string; days: number; rentalTotal: string; deposit: string;
+  youngRenterFee?: string | number;
   paymentStatus: string; paymentError: string | null; settlement: Record<string, number> | null; damageNote: string | null; car: PublicCar;
 }
 
@@ -301,11 +303,26 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
 function MyRentals() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { card } = useRentalSavedCard();
   const { data: rentals, isLoading } = useQuery<MyRental[]>({ queryKey: ["/api/rent/bookings"] });
   const cancel = useMutation({
     mutationFn: async (id: string) => (await apiRequest("POST", `/api/rent/bookings/${id}/cancel`, {})).json(),
     onSuccess: () => { toast({ title: "Rental cancelled", description: "Nothing was charged." }); queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] }); },
     onError: (e: Error) => toast({ title: "Could not cancel", description: e.message, variant: "destructive" }),
+  });
+  const confirmCard = useMutation({
+    mutationFn: async (r: MyRental) => {
+      const paymentConsent = buildRequestConsent(
+        { rentalTotal: r.rentalTotal, deposit: r.deposit, youngRenterFee: r.youngRenterFee ?? 0 },
+        card,
+      );
+      return (await apiRequest("POST", `/api/rent/bookings/${r.id}/payment-consent`, { paymentConsent })).json();
+    },
+    onSuccess: () => {
+      toast({ title: "Card confirmed", description: "PG Ride can collect using the card you just confirmed." });
+      queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] });
+    },
+    onError: (e: Error) => toast({ title: "Could not confirm card", description: e.message, variant: "destructive" }),
   });
   if (isLoading) return <div className="p-4"><Loader2 className="w-5 h-5 animate-spin" /></div>;
   if (!rentals?.length) return <p className="p-4 text-sm text-muted-foreground" data-testid="text-no-rentals">No rentals yet.</p>;
@@ -317,6 +334,8 @@ function MyRentals() {
         const settleLine = (r.status === "closed" || r.status === "returned")
           ? renterSettlementLine(r.settlement, r.deposit)
           : "";
+        const canConfirmCard = (r.status === "requested" || r.status === "confirmed")
+          && needsFreshPaymentConsent(r.paymentError);
         return (
           <Card key={r.id} data-testid={`card-my-rental-${r.id}`}>
             <CardContent className="p-4 space-y-1">
@@ -334,9 +353,22 @@ function MyRentals() {
               {recovery && (
                 <div className="space-y-1 pt-1" data-testid={`rental-payment-recovery-${r.id}`}>
                   <p className="text-xs text-destructive" data-testid={`text-rental-payment-error-${r.id}`}>{recovery}</p>
-                  <Link href={recoveryHref}>
-                    <Button variant="outline" size="sm" data-testid={`button-rental-fix-card-${r.id}`}>Update card</Button>
-                  </Link>
+                  <div className="flex flex-wrap gap-2">
+                    <Link href={recoveryHref}>
+                      <Button variant="outline" size="sm" data-testid={`button-rental-fix-card-${r.id}`}>Update card</Button>
+                    </Link>
+                    {canConfirmCard && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={confirmCard.isPending || !card}
+                        onClick={() => confirmCard.mutate(r)}
+                        data-testid={`button-rental-confirm-card-${r.id}`}
+                      >
+                        Confirm card
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
               {(r.status === "requested" || r.status === "confirmed") && (

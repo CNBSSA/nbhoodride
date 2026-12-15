@@ -305,6 +305,150 @@ export const DEST = { lat: 38.7823, lng: -77.0166, address: "National Harbor, MD
 export const uniqueEmail = (tag) => `${tag}-${Date.now()}-${Math.floor(Math.random() * 1e4)}@example.com`;
 
 /**
+ * WO #11375 cure 2: loopback Stripe stand-in that lists payment methods so
+ * chargedCardIdentity can fail closed without weakening production for fake
+ * keys. chargeMode "decline" keeps journey 30's "no charge, no hand-over";
+ * "succeed" is for money paths (journey 75/56).
+ */
+export async function rentalStripeStub(opts = {}) {
+  const {
+    pmId = "pm_e2e_rent",
+    last4 = "4242",
+    brand = "visa",
+    chargeMode = "decline",
+  } = opts;
+  const { createServer } = await import("node:http");
+  const intents = new Map();
+  const byKey = new Map();
+  const state = {
+    mode: chargeMode,
+    outageList: false,
+    /** When true, GET /v1/payment_intents fails — findRentalCharge cannot ask Stripe. */
+    intentsListOutage: false,
+    creates: [], refunds: [], cancels: [], captures: [],
+    pmId, last4, brand,
+  };
+  let n = 0;
+  const parse = (text) => {
+    const out = {};
+    for (const [k, v] of new URLSearchParams(text)) {
+      const m = /^(\w+)\[(\w+)\]$/.exec(k);
+      if (m) { out[m[1]] = out[m[1]] ?? {}; out[m[1]][m[2]] = v; } else out[k] = v;
+    }
+    return out;
+  };
+  const send = (res, code, body) => {
+    res.writeHead(code, { "Content-Type": "application/json", "request-id": `req_${++n}` });
+    res.end(JSON.stringify(body));
+  };
+  const cardRow = (id, customer) => ({
+    id, object: "payment_method", type: "card", customer,
+    card: { brand: state.brand, last4: state.last4, exp_month: 12, exp_year: 2030 },
+  });
+  const server = createServer(async (req, res) => {
+    let raw = ""; for await (const c of req) raw += c;
+    const url = new URL(req.url, "http://stub");
+    const body = parse(raw);
+    if (req.method === "GET" && url.pathname === "/v1/payment_methods") {
+      if (state.outageList) return send(res, 500, { error: { type: "api_error", message: "Stripe outage specimen" } });
+      const customer = url.searchParams.get("customer");
+      // List every common e2e PM id so journeys with different preferred ids
+      // (rent / fleet / own / young / drv / rent75) all find their charged card.
+      const ids = [...new Set([
+        state.pmId, "pm_e2e_rent", "pm_e2e_fleet", "pm_e2e_own", "pm_e2e_young",
+        "pm_e2e_drv", "pm_e2e_rent75", "pm_e2e", "pm_e2e_expired",
+        ...(state.extraPmIds ?? []),
+      ])];
+      return send(res, 200, {
+        object: "list",
+        data: ids.map((id) => ({
+          ...cardRow(id, customer),
+          card: {
+            brand: id.includes("expired") ? "visa" : state.brand,
+            last4: id.includes("expired") ? "0000" : state.last4,
+            exp_month: id.includes("expired") ? 1 : 12,
+            exp_year: id.includes("expired") ? 2020 : 2030,
+          },
+        })),
+        has_more: false,
+      });
+    }
+    if (req.method === "GET" && /^\/v1\/customers\//.test(url.pathname)) {
+      return send(res, 200, {
+        id: url.pathname.split("/").pop(), object: "customer",
+        invoice_settings: { default_payment_method: state.pmId },
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/v1/payment_intents") {
+      const key = req.headers["idempotency-key"];
+      const done = byKey.get(key);
+      if (done) return send(res, done.code, done.body);
+      if (state.mode === "decline") {
+        const pi = {
+          id: `pi_stub_${++n}`, object: "payment_intent", amount: Number(body.amount), currency: "usd",
+          customer: body.customer, metadata: body.metadata ?? {}, status: "requires_payment_method", created: n,
+        };
+        intents.set(pi.id, pi);
+        const err = { error: { type: "card_error", code: "card_declined", message: "Your card was declined.", payment_intent: pi } };
+        byKey.set(key, { code: 402, body: err });
+        state.creates.push({ key, pi, outcome: "declined" });
+        return send(res, 402, err);
+      }
+      const pi = {
+        id: `pi_stub_${++n}`, object: "payment_intent", amount: Number(body.amount), currency: "usd",
+        customer: body.customer, metadata: body.metadata ?? {}, created: n,
+        status: body.capture_method === "manual" ? "requires_capture" : "succeeded",
+      };
+      intents.set(pi.id, pi); byKey.set(key, { code: 200, body: pi });
+      state.creates.push({ key, pi, outcome: pi.status });
+      return send(res, 200, pi);
+    }
+    if (req.method === "GET" && url.pathname === "/v1/payment_intents") {
+      if (state.intentsListOutage) {
+        return send(res, 500, { error: { type: "api_error", message: "Stripe intents list outage specimen" } });
+      }
+      const customer = url.searchParams.get("customer");
+      const data = [...intents.values()].filter((p) => p.customer === customer).sort((a, b) => b.created - a.created);
+      return send(res, 200, { object: "list", data, has_more: false, url: "/v1/payment_intents" });
+    }
+    const one = /^\/v1\/payment_intents\/([\w]+)(?:\/(capture|cancel))?$/.exec(url.pathname);
+    if (one) {
+      const pi = intents.get(one[1]);
+      if (!pi) return send(res, 404, { error: { type: "invalid_request_error", message: "No such payment_intent" } });
+      if (!one[2]) return send(res, 200, pi);
+      if (pi.status !== "requires_capture") {
+        return send(res, 400, { error: { type: "invalid_request_error", message: `unexpected status ${pi.status}` } });
+      }
+      if (one[2] === "capture") {
+        pi.status = "succeeded";
+        if (body.amount_to_capture) pi.amount_received = Number(body.amount_to_capture);
+        state.captures.push({ id: pi.id, amount: pi.amount_received ?? pi.amount });
+      } else {
+        pi.status = "canceled";
+        state.cancels.push({ id: pi.id, amount: pi.amount });
+      }
+      return send(res, 200, pi);
+    }
+    if (req.method === "POST" && url.pathname === "/v1/refunds") {
+      const pi = intents.get(body.payment_intent);
+      const amount = body.amount !== undefined && body.amount !== ""
+        ? Number(body.amount)
+        : Number(pi?.amount ?? 0);
+      state.refunds.push({ payment_intent: body.payment_intent, amount });
+      return send(res, 200, { id: `re_stub_${++n}`, object: "refund", status: "succeeded", payment_intent: body.payment_intent, amount });
+    }
+    send(res, 404, { error: { type: "invalid_request_error", message: `stub has no ${req.method} ${url.pathname}` } });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    state,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+/**
  * WO #11375: paymentConsent matching a quote's exact rental charge and deposit
  * hold (to the cent). Journeys that POST /api/rent/bookings must send this.
  */

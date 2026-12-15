@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * The industry-standard rental rules (Festus 2026-09-28: "just copy industry
@@ -16,11 +16,13 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, rentBookWithCons
  *   - a driver who keeps a PG Ride car past their weeks pays every hour
  *     started at the weekly rent / 168, from earnings first.
  *
- * Stripe is a fake key here, so no card charge succeeds: the journey proves
- * what is taken from earnings, what is left for the card, and that failures
- * are said out loud. The arithmetic is unit-tested in shared/rental.test.ts.
+ * WO #11375 cure 2: loopback Stripe stub lists saved cards; charges decline.
+ * The arithmetic is unit-tested in shared/rental.test.ts.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_young", chargeMode: "decline" });
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const rider = new Session(base); await rider.login(FIXTURES.rider.email);
   const driver = new Session(base); await driver.login(FIXTURES.driver.email);
@@ -168,6 +170,8 @@ export async function run({ base, db, server }) {
     const withdraw = await driver.req("POST", "/api/driver/fleet-car/rent-from-earnings", { agree: false });
     check("with no car any more, there is nothing to agree to", withdraw.status === 404, JSON.stringify(withdraw.json));
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM wallet_transactions WHERE user_id=$1 AND reason IN ('driver_car_rent','driver_car_return','driver_car_rent_refund')", [FIXTURES.driver.id]).catch(() => {});
     await db.query("DELETE FROM driver_rent_charges WHERE assignment_id IN (SELECT id FROM driver_car_assignments WHERE car_id = ANY($1::varchar[]))", [carIds]).catch(() => {});
     await db.query("DELETE FROM driver_car_assignments WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});

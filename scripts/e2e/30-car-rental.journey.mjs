@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * Car rental, phase 1 (PG Ride Car Rental Master Plan): PG Ride lists its own
@@ -11,11 +11,19 @@ import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, 
  * a return that is recorded and priced whatever the card does, and the
  * sweep taking a car off the list the hour its insurance lapses.
  *
- * Stripe is a fake key here, so no charge can succeed: the journey proves
- * that failures are safe and said out loud; the arithmetic is unit-tested in
+ * WO #11375 cure 2: Stripe is a proper loopback stub that lists the saved
+ * card (so request can fail closed honestly) and declines charges (so
+ * collection still refuses hand-over). Arithmetic is unit-tested in
  * shared/rental.test.ts.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_rent", chargeMode: "decline" });
+  const server = await startServer({
+    STRIPE_API_BASE_FOR_TESTS: stub.url,
+    RENTAL_ENABLED: "true",
+    VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake",
+  });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const rider = new Session(base); await rider.login(FIXTURES.rider.email);
   const other = new Session(base); await other.login(FIXTURES.driver.email);
@@ -190,6 +198,8 @@ export async function run({ base, db, server }) {
     check("nor can they request it", (await rider.req("POST", "/api/rent/quote", { carId, startsAt: inDays(30), endsAt: inDays(31) })).status === 404);
     check("ops are told which car and why", await logShows(/Rental car taken off the list[\s\S]*Insurance/));
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("DELETE FROM rental_cars WHERE id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("UPDATE users SET stripe_customer_id=$2, stripe_payment_method_id=$3 WHERE id=$1", [FIXTURES.rider.id, cardBefore?.stripe_customer_id ?? null, cardBefore?.stripe_payment_method_id ?? null]).catch(() => {});
