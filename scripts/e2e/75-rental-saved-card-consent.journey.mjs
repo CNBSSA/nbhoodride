@@ -1030,19 +1030,69 @@ export async function run({ base, db }) {
       await page.waitForTimeout(600);
       const consentAfterDate = page.locator('[data-testid="checkbox-rent-payment-consent"]');
       check("UI consent reset after in-place date/quote change (unticked)", !(await consentAfterDate.isChecked()), `checked=${await consentAfterDate.isChecked()}`);
-      // Re-open form at the new dates so subsequent draft/card-setup legs use uiToLocal2.
-      await openRentForm(page, uiFromLocal, uiToLocal2);
+      // Cure 5 residual: stay on the in-place dates (uiToLocal2 already on the form).
+      // Do NOT re-open via openRentForm with dates re-injected — that hid whether
+      // the return path kept them.
+      const fromBeforeCard = await page.locator('[data-testid="input-rent-from"]').inputValue();
+      const toBeforeCard = await page.locator('[data-testid="input-rent-to"]').inputValue();
+      check("UI pre-card-setup dates are the in-place changed end date",
+        fromBeforeCard === uiFromLocal && toBeforeCard === uiToLocal2,
+        `from=${fromBeforeCard} to=${toBeforeCard} expectFrom=${uiFromLocal} expectTo=${uiToLocal2}`);
 
-      // Card-setup return: typed facts survive via draft.
+      // Card-setup return: typed facts + uploaded licence specimen survive via draft.
       await page.locator('[data-testid="input-rent-licence"]').fill("UI75LICENCE");
       await page.locator('[data-testid="input-rent-dob"]').fill("1990-01-15");
       await page.locator('[data-testid="input-rent-licence-issued"]').fill("2015-01-15");
       await page.locator('[data-testid="input-rent-licence-expires"]').fill("2030-01-15");
+      // Upload a real 1×1 PNG through the native file input (ObjectUploader).
+      const licencePngPath = "/tmp/wo11375-licence.png";
+      await page.locator('[data-testid="input-file-native"]').setInputFiles(licencePngPath);
+      await page.waitForTimeout(1200);
+      const uploadLabelBefore = await page.locator('[data-testid="button-rent-upload-licence"]').innerText().catch(() => "");
+      check("UI licence specimen uploaded before card-setup",
+        /Licence photo added/.test(uploadLabelBefore),
+        uploadLabelBefore);
+      const draftBefore = await page.evaluate(() => {
+        try { return JSON.parse(sessionStorage.getItem("pgride:rent-request-draft") || "null"); } catch { return null; }
+      });
+      check("UI rent draft stores licenceImageUrl specimen before card-setup",
+        !!draftBefore?.licenceImageUrl && /\/api\/objects\/db-upload\//.test(draftBefore.licenceImageUrl),
+        JSON.stringify(draftBefore));
+      const specimenUrl = draftBefore?.licenceImageUrl || "";
+
       await page.click('[data-testid="button-rental-change-card"]');
       await page.waitForURL(/card-setup/, { timeout: 15000 });
       check("UI change-card navigates to card-setup with return", /card-setup/.test(page.url()) && /return=/.test(page.url()), page.url());
-      // Simulate return to rent with same car/dates (card-setup would redirect).
-      await openRentForm(page, uiFromLocal, uiToLocal2);
+      // Cure 5 residual: return via the real back link (encoded from/to/car), not a re-goto with dates.
+      await page.click('[data-testid="button-back-card-setup"]');
+      // SPA wouter Link — wait until location leaves card-setup (not CDP frameNavigated alone).
+      {
+        const start = Date.now();
+        while (Date.now() - start < 20000) {
+          const href = await page.evaluate(() => location.href).catch(() => "");
+          if (/\/rent/.test(href) && !/card-setup/.test(href)) break;
+          await page.waitForTimeout(100);
+        }
+      }
+      const returnHref = await page.evaluate(() => location.href).catch(() => page.url());
+      check("UI card-setup back link lands on /rent return path",
+        /\/rent/.test(returnHref) && !/card-setup/.test(returnHref) && /from=/.test(returnHref) && /to=/.test(returnHref) && /car=/.test(returnHref),
+        returnHref);
+      await page.waitForSelector('[data-testid="rent-page"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="rental-saved-card-panel"], [data-testid="rent-request-form"], [data-testid="input-rent-from"]', { timeout: 20000 });
+      // If the form collapsed, open the same car without replacing dates from a fresh openRentForm.
+      const rentBtnAfter = page.locator(`[data-testid="button-rent-car-${carId}"]`).first();
+      if (await rentBtnAfter.count()) await rentBtnAfter.click();
+      await page.waitForSelector('[data-testid="input-rent-licence"]', { timeout: 20000 });
+
+      const fromKept = await page.locator('[data-testid="input-rent-from"]').inputValue();
+      const toKept = await page.locator('[data-testid="input-rent-to"]').inputValue();
+      check("UI card-setup return keeps rental collect date (not re-injected)",
+        fromKept === uiFromLocal,
+        `from=${fromKept} expect=${uiFromLocal} href=${returnHref}`);
+      check("UI card-setup return keeps rental return date (not re-injected)",
+        toKept === uiToLocal2,
+        `to=${toKept} expect=${uiToLocal2} href=${returnHref}`);
       const licenceKept = await page.locator('[data-testid="input-rent-licence"]').inputValue();
       const dobKept = await page.locator('[data-testid="input-rent-dob"]').inputValue();
       const issuedKept = await page.locator('[data-testid="input-rent-licence-issued"]').inputValue();
@@ -1052,7 +1102,15 @@ export async function run({ base, db }) {
       check("UI card-setup return keeps typed licence issued draft", issuedKept === "2015-01-15", issuedKept);
       check("UI card-setup return keeps typed licence expires draft", expiresKept === "2030-01-15", expiresKept);
       const uploadLabel = await page.locator('[data-testid="button-rent-upload-licence"]').innerText().catch(() => "");
-      check("UI card-setup return keeps licence upload control", /Licence photo|licence/i.test(uploadLabel), uploadLabel);
+      check("UI card-setup return keeps uploaded licence specimen label",
+        /Licence photo added/.test(uploadLabel),
+        uploadLabel);
+      const draftAfter = await page.evaluate(() => {
+        try { return JSON.parse(sessionStorage.getItem("pgride:rent-request-draft") || "null"); } catch { return null; }
+      });
+      check("UI card-setup return keeps licenceImageUrl specimen in draft",
+        draftAfter?.licenceImageUrl === specimenUrl && !!specimenUrl,
+        JSON.stringify({ before: specimenUrl, after: draftAfter?.licenceImageUrl }));
       check("UI consent not silently pre-ticked after card-setup return",
         !(await page.locator('[data-testid="checkbox-rent-payment-consent"]').isChecked()),
         `checked=${await page.locator('[data-testid="checkbox-rent-payment-consent"]').isChecked()}`);
@@ -1323,6 +1381,38 @@ export async function run({ base, db }) {
         await consentFleet.check();
         const askBtn = page.locator(`[data-testid="button-ask-fleet-car-${carId}"]`);
         check("UI fleet Ask enabled after consent", !(await askBtn.isDisabled()), `disabled=${await askBtn.isDisabled()}`);
+        // Cure 5 residual: click Ask through to a recorded request + consent (not enabled-only).
+        const asksBefore = ((await a.req("GET", "/api/admin/rental/assignments")).json ?? [])
+          .filter((x) => x.carId === carId && x.driverUserId === FIXTURES.driver.id && x.status === "requested").length;
+        await askBtn.click();
+        await page.waitForTimeout(1500);
+        await page.waitForSelector('[data-testid="card-my-fleet-car"], [data-testid="card-fleet-car-offer"]', { timeout: 20000 });
+        const mineAfterAsk = await d.req("GET", "/api/driver/fleet-car");
+        check("UI fleet Ask records requested assignment on my car",
+          mineAfterAsk.status === 200
+          && mineAfterAsk.json?.status === "requested"
+          && mineAfterAsk.json?.car?.id === carId
+          && mineAfterAsk.json?.weeks === 1,
+          JSON.stringify({ status: mineAfterAsk.json?.status, weeks: mineAfterAsk.json?.weeks, car: mineAfterAsk.json?.car?.id, msg: mineAfterAsk.json?.message }));
+        check("UI fleet Ask strips paymentMethodId on driver view",
+          mineAfterAsk.json?.paymentConsent?.paymentMethodId === undefined
+          && mineAfterAsk.json?.paymentConsent?.cardLast4 === "4242",
+          JSON.stringify(mineAfterAsk.json?.paymentConsent));
+        const adminAfterAsk = ((await a.req("GET", "/api/admin/rental/assignments")).json ?? [])
+          .find((x) => x.id === mineAfterAsk.json?.id);
+        check("UI fleet Ask stores consented paymentMethodId for admin",
+          adminAfterAsk?.paymentConsent?.paymentMethodId === "pm_e2e_rent75"
+          && adminAfterAsk?.paymentConsent?.cardLast4 === "4242"
+          && adminAfterAsk?.status === "requested",
+          JSON.stringify(adminAfterAsk?.paymentConsent));
+        const asksAfter = ((await a.req("GET", "/api/admin/rental/assignments")).json ?? [])
+          .filter((x) => x.carId === carId && x.driverUserId === FIXTURES.driver.id && x.status === "requested").length;
+        check("UI fleet Ask created exactly one new requested assignment",
+          asksAfter === asksBefore + 1,
+          `before=${asksBefore} after=${asksAfter}`);
+        if (mineAfterAsk.json?.id) assignmentIds.push(mineAfterAsk.json.id);
+        // Leave the form clean for later cleanup.
+        await d.req("POST", "/api/driver/fleet-car/cancel").catch(() => {});
       }
 
       await ctx.close();

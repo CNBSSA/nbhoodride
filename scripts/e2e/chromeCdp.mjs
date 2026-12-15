@@ -168,6 +168,20 @@ class Locator {
       sel: this.selector, name,
     });
   }
+  /** WO #11375 cure 5: native file input (ObjectUploader) for licence specimen. */
+  async setInputFiles(filePath) {
+    const paths = Array.isArray(filePath) ? filePath : [filePath];
+    await this.page._waitFor(this.selector);
+    const { root } = await this.page.session.send("DOM.getDocument", { depth: 0 });
+    const { nodeId } = await this.page.session.send("DOM.querySelector", {
+      nodeId: root.nodeId,
+      selector: this.selector,
+    });
+    if (!nodeId) throw new Error(`setInputFiles missing ${this.selector}`);
+    await this.page.session.send("DOM.setFileInputFiles", { nodeId, files: paths });
+    // Give the ObjectUploader onChange + PUT a moment to finish.
+    await this.page.waitForTimeout(800);
+  }
 }
 
 class Page {
@@ -185,7 +199,13 @@ class Page {
     });
   }
   locator(selector) { return new Locator(this, selector); }
+  /** Prefer live location.href — wouter Link navigations do not always emit frameNavigated. */
   url() { return this._url; }
+  async liveUrl() {
+    const href = await this.evaluate(() => location.href).catch(() => this._url);
+    this._url = href || this._url;
+    return this._url;
+  }
   async evaluate(fn, arg) {
     const expression = arg === undefined
       ? `(${fn.toString()})()`
