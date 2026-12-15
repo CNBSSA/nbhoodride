@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng } from "./harness.mjs";
+import { Session, check, section, serverLog, FIXTURES, tinyPng, rentBookWithConsent, driverRentPaymentConsent } from "./harness.mjs";
 
 /**
  * A driver with no car drives a PG Ride car (Car Rental Master Plan,
@@ -63,15 +63,23 @@ export async function run({ base, db, server }) {
     check("the public rental seed car, not offered to drivers, is not", !(offered.json?.cars ?? []).some((c) => c.id === "e2e-rental-car"));
     const tooLong = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 13 });
     check("more than 12 weeks is refused", tooLong.status === 400);
-    const asked = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1 });
+    const noPayConsent = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1 });
+    check("asking without payment consent is refused", noPayConsent.status === 400 && /Confirm the weekly rent/.test(noPayConsent.json?.message ?? ""), JSON.stringify(noPayConsent.json));
+    const asked = await applicant.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1,
+      paymentConsent: driverRentPaymentConsent(260, 2, false),
+    });
     check("they ask for 2 weeks at the car's own rent; nothing is charged", asked.status === 200 && asked.json?.status === "requested" && asked.json?.weeklyRent === "260.00" && asked.json?.paymentStatus === "none", JSON.stringify(asked.json?.message ?? asked.json));
+    check("and the rent consent is recorded", asked.json?.paymentConsent?.weeklyRent === 260 && asked.json?.paymentConsent?.weeks === 2, JSON.stringify(asked.json?.paymentConsent));
     const aId = asked.json?.id;
-    check("a second request while one is open is refused", (await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(30), weeks: 1 })).status === 409);
+    check("a second request while one is open is refused", (await applicant.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(30), weeks: 1, paymentConsent: driverRentPaymentConsent(260, 1, false),
+    })).status === 409);
     check("PG Ride is paged", await logShows(/A driver asks for a PG Ride car/));
 
     section("One car, one set of days, whichever door");
     const pubLicence = await upload(rider);
-    const clash = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(5), endsAt: inDays(6), licenceNumber: "M123456789", licenceImageUrl: pubLicence });
+    const clash = await rentBookWithConsent(rider, { carId, startsAt: inDays(5), endsAt: inDays(6), licenceNumber: "M123456789", licenceImageUrl: pubLicence });
     check("a public renter may still ask for those days while the driver's is only a request", clash.status === 200, JSON.stringify(clash.json?.message ?? clash.status));
     check("the desk assigns the car to the driver", (await admin.req("POST", `/api/admin/rental/assignments/${aId}/assign`)).status === 200);
     const blocked = await admin.req("POST", `/api/admin/rental/bookings/${clash.json?.id}/confirm`);

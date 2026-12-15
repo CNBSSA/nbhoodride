@@ -304,6 +304,53 @@ export const PICKUP = { lat: 38.9073, lng: -76.7781, address: "Bowie, MD" };
 export const DEST = { lat: 38.7823, lng: -77.0166, address: "National Harbor, MD" };
 export const uniqueEmail = (tag) => `${tag}-${Date.now()}-${Math.floor(Math.random() * 1e4)}@example.com`;
 
+/**
+ * WO #11375: paymentConsent matching a quote's exact rental charge and deposit
+ * hold (to the cent). Journeys that POST /api/rent/bookings must send this.
+ */
+export function rentalPaymentConsent(quote, extras = {}) {
+  return {
+    accepted: true,
+    rentalTotal: Number(quote.rentalTotal),
+    deposit: Number(quote.deposit),
+    youngRenterFee: Number(quote.youngRenterFee ?? 0),
+    cardLast4: extras.cardLast4 ?? "4242",
+    cardBrand: extras.cardBrand ?? "visa",
+    acceptedAt: extras.acceptedAt ?? new Date().toISOString(),
+  };
+}
+
+/** WO #11375: consent for a driver fleet-car request (weekly rent × weeks). */
+export function driverRentPaymentConsent(weeklyRent, weeks, fromEarnings = false, extras = {}) {
+  const w = Math.max(1, Math.round(Number(weeks) || 1));
+  const weekly = Number(weeklyRent);
+  return {
+    accepted: true,
+    weeklyRent: weekly,
+    weeks: w,
+    rentTotal: Math.round(weekly * w * 100) / 100,
+    fromEarnings: !!fromEarnings,
+    cardLast4: extras.cardLast4 ?? "4242",
+    cardBrand: extras.cardBrand ?? "visa",
+    acceptedAt: extras.acceptedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Quote then book with recorded consent (WO #11375). Prefer this over a bare
+ * POST /api/rent/bookings so the consent amounts always match the server quote.
+ */
+export async function rentBookWithConsent(session, body) {
+  const qBody = { carId: body.carId, startsAt: body.startsAt, endsAt: body.endsAt };
+  if (body.dateOfBirth) qBody.dateOfBirth = body.dateOfBirth;
+  const q = await session.req("POST", "/api/rent/quote", qBody);
+  const quote = q.json?.quote;
+  const paymentConsent = quote
+    ? rentalPaymentConsent(quote, { cardLast4: body.cardLast4, cardBrand: body.cardBrand })
+    : body.paymentConsent;
+  return session.req("POST", "/api/rent/bookings", { ...body, paymentConsent });
+}
+
 /** A real 1×1 PNG: what a photo upload looks like to the store's signature check. */
 export function tinyPng() {
   return Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");

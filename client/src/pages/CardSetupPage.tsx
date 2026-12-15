@@ -18,14 +18,22 @@ import {
   type SavedCardSummary,
 } from '@shared/paymentMethodDisplay';
 
-/** Header with a back link to Profile — this route is reached from Profile's
- *  "Payment Methods" button but lives outside the tab-shell (Home.tsx), so
- *  without this there was no way back except an OS/browser back gesture,
- *  which doesn't exist in the Capacitor app shell. Riders got stuck here. */
+/** Safe in-app return path from ?return= (WO #11375: rental keeps dates/form). */
+function cardSetupReturnTo(): string {
+  if (typeof window === "undefined") return "/";
+  const raw = new URLSearchParams(window.location.search).get("return");
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/";
+  return raw;
+}
+
+/** Header with a back link — Profile by default, or ?return= (e.g. /rent?from=…).
+ *  This route lives outside the tab-shell (Home.tsx), so without this there was
+ *  no way back except an OS/browser back gesture in the Capacitor app shell. */
 function CardSetupHeader() {
+  const backHref = cardSetupReturnTo();
   return (
     <div className="flex items-center gap-3 mb-6">
-      <Link href="/">
+      <Link href={backHref}>
         <button className="p-1 -ml-1" data-testid="button-back-card-setup" aria-label="Back">
           <ArrowLeft className="h-5 w-5" />
         </button>
@@ -308,7 +316,7 @@ export function CardSetupPage() {
       <CardSetupHeader />
       <div className="-mt-4 mb-6">
         <p className="text-muted-foreground">
-          Manage your payment methods for rides
+          Manage your payment methods for rides and car rentals
         </p>
       </div>
 

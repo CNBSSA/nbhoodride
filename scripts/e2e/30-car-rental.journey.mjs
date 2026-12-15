@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent } from "./harness.mjs";
 
 /**
  * Car rental, phase 1 (PG Ride Car Rental Master Plan): PG Ride lists its own
@@ -83,11 +83,19 @@ export async function run({ base, db, server }) {
     check("a renter may see a listed car's photo", photoSeen.status === 200, `${photoSeen.status}`);
     // A returning renter's licence photo is on file (rental_renters) and is reused;
     // a first-time renter without one is refused (journey 34).
-    const onFile = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
+    const noConsent = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
+    check("a request without payment consent is refused", noConsent.status === 400 && /Confirm the rental charge/.test(noConsent.json?.message ?? ""), JSON.stringify(noConsent.json));
+    const badConsent = await rider.req("POST", "/api/rent/bookings", {
+      carId, startsAt: from, endsAt: to, licenceNumber: "M123456789",
+      paymentConsent: rentalPaymentConsent({ rentalTotal: 1, deposit: 150, youngRenterFee: 0 }),
+    });
+    check("tampered consent amounts are refused to the cent", badConsent.status === 400 && /135\.00/.test(badConsent.json?.message ?? ""), JSON.stringify(badConsent.json));
+    const onFile = await rentBookWithConsent(rider, { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
     check("a returning renter's licence photo on file is used", onFile.status === 200 && /^\/api\/objects\/db-upload\//.test(onFile.json?.licenceImageUrl ?? ""), JSON.stringify(onFile.json?.message ?? onFile.json?.licenceImageUrl));
+    check("and the request consent is recorded on the booking", onFile.json?.paymentConsent?.rentalTotal === 135 && onFile.json?.paymentConsent?.deposit === 150, JSON.stringify(onFile.json?.paymentConsent));
     await rider.req("POST", `/api/rent/bookings/${onFile.json?.id}/cancel`);
     const licence = await upload(rider);
-    const asked = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "m123456789", licenceImageUrl: licence, rentalTotal: 1 });
+    const asked = await rentBookWithConsent(rider, { carId, startsAt: from, endsAt: to, licenceNumber: "m123456789", licenceImageUrl: licence, rentalTotal: 1 });
     check("a request with a licence is taken, priced by the server, and charges nothing", asked.status === 200 && asked.json?.status === "requested" && asked.json?.rentalTotal === "135.00" && asked.json?.paymentStatus === "none" && asked.json?.licenceNumber === "M123456789", JSON.stringify(asked.json?.message ?? { s: asked.json?.status, t: asked.json?.rentalTotal }));
     check("and the renter is never shown payment ids", asked.json && !("chargeIntentId" in asked.json) && !("depositIntentId" in asked.json));
     const bookingId = asked.json?.id;
@@ -95,7 +103,7 @@ export async function run({ base, db, server }) {
 
     section("Only one rental holds a car for any hour");
     const otherLicence = await upload(other);
-    const clash = await other.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(4), endsAt: inDays(5), licenceNumber: "D987654321", licenceImageUrl: otherLicence });
+    const clash = await rentBookWithConsent(other, { carId, startsAt: inDays(4), endsAt: inDays(5), licenceNumber: "D987654321", licenceImageUrl: otherLicence });
     check("a second person may ask for overlapping days while the first is only a request", clash.status === 200 && clash.json?.status === "requested", JSON.stringify(clash.json?.message ?? clash.json?.status));
     // The second renter's driving record is checked first (journey 34 walks that step).
     await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.driver.id}/record`, { result: "cleared" });
@@ -138,7 +146,7 @@ export async function run({ base, db, server }) {
 
     section("One car is out on one rental at a time");
     const nextLicence = licence;
-    const next = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(8), endsAt: inDays(9), licenceNumber: "M123456789", licenceImageUrl: nextLicence });
+    const next = await rentBookWithConsent(rider, { carId, startsAt: inDays(8), endsAt: inDays(9), licenceNumber: "M123456789", licenceImageUrl: nextLicence });
     check("the next rental is requested and confirmed", next.status === 200 && (await admin.req("POST", `/api/admin/rental/bookings/${next.json?.id}/confirm`)).status === 200, JSON.stringify(next.json?.message ?? next.json?.status));
     await db.query("UPDATE rental_bookings SET status='collected', collect_odometer=9000 WHERE id=$1", [bookingId]);
     const early = await admin.req("POST", `/api/admin/rental/bookings/${next.json?.id}/collect`, { odometer: 10000, photos: handPhotos });
@@ -167,7 +175,7 @@ export async function run({ base, db, server }) {
     check("the renter sees the damage and what it cost", seenBack?.damageNote === "Scratch on rear bumper" && seenBack?.settlement?.extrasTotal === 166);
 
     section("Cancelling before collection is free");
-    const second = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(20), endsAt: inDays(21), licenceNumber: "M123456789", licenceImageUrl: licence });
+    const second = await rentBookWithConsent(rider, { carId, startsAt: inDays(20), endsAt: inDays(21), licenceNumber: "M123456789", licenceImageUrl: licence });
     const cancelled = await rider.req("POST", `/api/rent/bookings/${second.json?.id}/cancel`, { reason: "Plans changed" });
     check("the renter cancels a request and nothing was charged", cancelled.status === 200 && cancelled.json?.status === "cancelled" && cancelled.json?.paymentStatus === "none", JSON.stringify(cancelled.json?.message ?? cancelled.json?.status));
     check("a returned rental cannot be cancelled", (await rider.req("POST", `/api/rent/bookings/${bookingId}/cancel`)).status === 409);

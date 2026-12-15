@@ -20,6 +20,11 @@ import {
   ASSIGNMENT_OPEN, RENT_CHARGE_LEAD_MS, WEEK_MS, driverLateFee, fleetDriverMayDrive, money, qualificationProblems, quoteDriverAssignment, rentalsOverlap, settleReturn,
   splitFromEarnings,
 } from "@shared/rental";
+import {
+  storeDriverRentConsent,
+  validateDriverRentConsent,
+  type DriverRentConsent,
+} from "@shared/rentalPaymentConsent";
 import { intentDeclined, stripeDeclined, stripeSaidNo, stripeService } from "../stripeService";
 import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
@@ -87,24 +92,33 @@ export async function requestFleetCar(driverUserId: string, body: any, now: Date
   if (!profile) throw new RentalError("Apply to drive first: a PG Ride car is for PG Ride drivers.", 403);
   if (profile.isSuspended) throw new RentalError("Your driver account is suspended. Contact support.", 403);
   if (!profile.licenseImageUrl) throw new RentalError("Upload your driving licence in your driver documents first.", 400);
-  if (stripeService.isEnabled && !(await driverCard(driverUserId))) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
+  if (!stripeService.isEnabled) {
+    throw new RentalError("Card payments are not set up on this deployment, so a PG Ride car cannot be requested. Nothing will be charged.", 503);
+  }
+  if (!(await driverCard(driverUserId))) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
   const [open] = await db.select({ id: driverCarAssignments.id }).from(driverCarAssignments)
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), inArray(driverCarAssignments.status, [...ASSIGNMENT_OPEN]))).limit(1);
   if (open) throw new RentalError("You already have a PG Ride car, or a request for one. Cancel it first to ask for another.", 409);
   const car = await offeredCar(clean(body?.carId, 64), now);
   const q = quoteDriverAssignment(car, body?.startsAt, body?.weeks, now);
   if (!q.ok) throw new RentalError(q.error);
+  const fromEarnings = body?.rentFromEarnings === true;
+  const consentErr = validateDriverRentConsent(body?.paymentConsent, q.quote, fromEarnings);
+  if (consentErr) throw new RentalError(consentErr, 400);
   const held = await holdingBookings(car.id);
   if (held.some((h) => rentalsOverlap(h, q.quote))) throw new RentalError("That car is already out for some of those days. Pick another car or another start.", 409);
+  const paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now);
   const [a] = await db.insert(driverCarAssignments).values({
     carId: car.id, driverUserId, status: "requested", startsAt: q.quote.startsAt, weeks: q.quote.weeks, endsAt: q.quote.endsAt,
     weeklyRent: q.quote.weeklyRent.toFixed(2),
     // The driver's written agreement (the sentence shown beside the box) to pay rent from earnings first.
-    rentFromEarningsAgreedAt: body?.rentFromEarnings === true ? now : null,
+    rentFromEarningsAgreedAt: fromEarnings ? now : null,
+    paymentConsent,
   }).returning();
   opsAlert(formatOpsAlert("🔑 A driver asks for a PG Ride car", [
     ["Car", `${car.year} ${car.make} ${car.model} (${car.licensePlate})`], ["From", q.quote.startsAt.toISOString()], ["Weeks", q.quote.weeks],
-    ["Rent", `${money(q.quote.weeklyRent)} a week`], ["Driver approved", profile.approvalStatus === "approved" ? "yes" : `no (${profile.approvalStatus})`],
+    ["Rent", `${money(q.quote.weeklyRent)} a week`], ["Consent", `recorded for ${money(q.quote.weeklyRent)} × ${q.quote.weeks}`],
+    ["Driver approved", profile.approvalStatus === "approved" ? "yes" : `no (${profile.approvalStatus})`],
     ["Next", "Assign or decline in Admin, Car rental"],
   ]));
   return a;

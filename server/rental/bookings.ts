@@ -15,6 +15,12 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
 import { driverCarAssignments, rentalBookings, rentalCars, rentalRenters, type RentalBooking } from "@shared/schema";
 import { HOLDS_THE_CAR, RENTER_MAY_CANCEL, ageOn, drivingRecordCurrent, money, qualificationProblems, quoteRental, rentalsOverlap, renterProblems, settleReturn } from "@shared/rental";
+import {
+  storeCollectionConsent,
+  storeRequestConsent,
+  validateRequestConsent,
+  type RentalRequestConsent,
+} from "@shared/rentalPaymentConsent";
 import { saveRenterFacts } from "./renters";
 import { intentDeclined, stripeDeclined, stripeService } from "../stripeService";
 import { storage } from "../storage";
@@ -58,25 +64,35 @@ export async function quoteFor(carId: string, startsAt: unknown, endsAt: unknown
 export async function requestRental(renterId: string, body: any, now: Date = new Date()): Promise<RentalBooking> {
   const block = await riderBookingBlock(renterId);
   if (block) throw new RentalError(block, 403);
-  if (stripeService.isEnabled && !(await renterCard(renterId))) throw new RentalError("Add a payment card in Profile first: the rental and the deposit go on your card at collection.");
+  // WO #11375: refuse openly when payments are unconfigured — a request that
+  // can never be collected only strands the renter at the desk.
+  if (!stripeService.isEnabled) {
+    throw new RentalError("Card payments are not set up on this deployment, so a rental cannot be requested. Nothing will be charged.", 503);
+  }
+  if (!(await renterCard(renterId))) throw new RentalError("Add a payment card in Profile first: the rental and the deposit go on your card at collection.");
   const renter = await saveRenterFacts(renterId, body);
   if (renter.recordStatus === "refused") throw new RentalError(`PG Ride cannot rent a car to you on your driving record${renter.recordNote ? `: ${renter.recordNote}` : "."} If your licence has changed, enter the new one.`, 403);
   const { car, quote, available } = await quoteFor(clean(body?.carId, 64), body?.startsAt, body?.endsAt, now, renter.dateOfBirth);
+  const consentErr = validateRequestConsent(body?.paymentConsent, quote);
+  if (consentErr) throw new RentalError(consentErr, 400);
   const problems = renterProblems(renter, quote.startsAt, quote.endsAt);
   if (problems.length) throw new RentalError(problems.join(" "), 400, problems);
   if (!available) throw new RentalError("That car is already booked for some of those days. Try other dates.", 409);
   const [full] = await db.select().from(rentalCars).where(eq(rentalCars.id, car.id));
+  const paymentConsent = storeRequestConsent(body.paymentConsent as RentalRequestConsent, now);
   const [booking] = await db.insert(rentalBookings).values({
     carId: car.id, renterId, startsAt: quote.startsAt, endsAt: quote.endsAt, days: quote.days,
     dailyPrice: quote.dailyPrice.toFixed(2), youngRenterFee: quote.youngRenterFee.toFixed(2), rentalTotal: quote.rentalTotal.toFixed(2), deposit: quote.deposit.toFixed(2),
     milesAllowed: quote.milesAllowed, extraMileFee: full.extraMileFee, lateHourFee: full.lateHourFee,
     status: "requested", licenceNumber: renter.licenceNumber, licenceImageUrl: renter.licenceImageUrl,
+    paymentConsent,
   }).returning();
   const recordReady = drivingRecordCurrent(renter, quote.startsAt);
   const young: Array<[string, string]> = quote.youngRenterFee > 0 ? [["Young-renter fee", money(quote.youngRenterFee)]] : [];
   opsAlert(formatOpsAlert("🔑 Car rental requested", [
     ["Car", `${car.year} ${car.make} ${car.model}`], ["From", quote.startsAt.toISOString()], ["Days", quote.days],
     ["Rental", money(quote.rentalTotal)], ...young, ["Deposit", money(quote.deposit)],
+    ["Consent", `recorded for ${money(quote.rentalTotal)} + deposit hold ${money(quote.deposit)}`],
     ["Driving record", recordReady ? "cleared" : "NOT CHECKED: check it in Admin, Car rental, Renters before confirming"],
     ["Next", car.ownerKind === "private" ? "The owner accepts or declines in My cars" : "Confirm or decline in Admin, Car rental"],
   ]));
@@ -315,6 +331,10 @@ export async function collectRental(bookingId: string, actorId: string, body: an
   if (!stripeService.isEnabled) throw new RentalError("Card payments are not set up on this deployment, so the deposit cannot be held. The car cannot be handed over.", 503);
   const card = await renterCard(b.renterId);
   if (!card) throw new RentalError("The renter has no card on file. They add one in Profile, then try again.", 409);
+  // WO #11375: collection records consent for the exact booking amounts (the
+  // desk already shows them). Without a saved request consent the hand-over
+  // still records what was charged at the desk.
+  const collectionConsent = storeCollectionConsent(b, actorId, now);
 
   let chargeIntentId = b.chargeIntentId;
   try {
@@ -324,7 +344,7 @@ export async function collectRental(bookingId: string, actorId: string, body: an
     }
   } catch (err) {
     await db.update(rentalBookings).set({ paymentError: `Rental charge declined: ${errText(err)}` }).where(eq(rentalBookings.id, b.id));
-    opsAlert(formatOpsAlert("💳 Rental charge declined at collection", [["Booking", b.id.slice(0, 8)], ["Amount", money(b.rentalTotal)], ["Reason", errText(err)], ["Effect", "Car not handed over"]]));
+    opsAlert(formatOpsAlert("💳 Rental charge declined at collection", [["Booking", b.id.slice(0, 8)], ["Amount", money(b.rentalTotal)], ["Reason", errText(err)], ["Effect", "Car not handed over — renter updates card in Profile, then retry"]]));
     throw new RentalError(`The rental could not be charged to the renter's card (${errText(err)}). The car stays here.`, 402);
   }
 
@@ -336,8 +356,8 @@ export async function collectRental(bookingId: string, actorId: string, body: an
       await db.update(rentalBookings).set({ depositIntentId }).where(eq(rentalBookings.id, b.id));
     } catch (err) {
       await db.update(rentalBookings).set({ paymentError: `Deposit hold declined: ${errText(err)}` }).where(eq(rentalBookings.id, b.id));
-      opsAlert(formatOpsAlert("💳 Rental deposit hold declined", [["Booking", b.id.slice(0, 8)], ["Deposit", money(b.deposit)], ["Reason", errText(err)], ["Effect", "Rental charged, car not handed over. The renter can retry with another card, or cancel for a refund"]]));
-      throw new RentalError(`The rental was charged but the deposit could not be held (${errText(err)}). The car stays here; try again, or the renter can cancel for a full refund.`, 402);
+      opsAlert(formatOpsAlert("💳 Rental deposit hold declined", [["Booking", b.id.slice(0, 8)], ["Deposit", money(b.deposit)], ["Reason", errText(err)], ["Effect", "Rental charged, car not handed over. The renter can retry with another card, or cancel for a refund of the rental charge (the uncaptured deposit hold is released, not refunded)"]]));
+      throw new RentalError(`The rental was charged but the deposit could not be held (${errText(err)}). The car stays here; try again, or the renter can cancel for a full refund of the rental charge (any uncaptured deposit hold is released).`, 402);
     }
   }
 
@@ -352,7 +372,7 @@ export async function collectRental(bookingId: string, actorId: string, body: an
     if (busy) return { kind: "busy" as const, row: cur, why: busy };
     const [updated] = await tx.update(rentalBookings).set({
       status: "collected", collectedAt: now, collectOdometer: odometer, collectPhotos: photos,
-      depositIntentId, paymentStatus: "charged", paymentError: null, updatedAt: now,
+      depositIntentId, paymentStatus: "charged", paymentError: null, collectionConsent, updatedAt: now,
     }).where(eq(rentalBookings.id, b.id)).returning();
     return { kind: "done" as const, row: updated };
   });

@@ -1,0 +1,167 @@
+import { describe, it, expect } from "vitest";
+import {
+  amountsMatch,
+  buildDriverRentConsent,
+  buildRequestConsent,
+  collectionConfirmText,
+  describeDepositSettlement,
+  driverRentConsentText,
+  isCardExpired,
+  paymentRecoveryMessage,
+  rentalPaymentGate,
+  requestConsentText,
+  renterSettlementLine,
+  savedCardCaption,
+  validateDriverRentConsent,
+  validateRequestConsent,
+} from "./rentalPaymentConsent";
+
+describe("amountsMatch", () => {
+  it("matches to the cent across string and number", () => {
+    expect(amountsMatch(135, "135.00")).toBe(true);
+    expect(amountsMatch(135.005, 135.01)).toBe(true);
+    expect(amountsMatch(135, 135.01)).toBe(false);
+  });
+});
+
+describe("isCardExpired", () => {
+  it("treats the expiry month as still valid through its last day", () => {
+    expect(isCardExpired(12, 2026, new Date("2026-12-15T12:00:00Z"))).toBe(false);
+    expect(isCardExpired(11, 2026, new Date("2026-12-01T00:00:00Z"))).toBe(true);
+    expect(isCardExpired(0, 2026, new Date("2026-01-01T00:00:00Z"))).toBe(true);
+  });
+});
+
+describe("rentalPaymentGate", () => {
+  const card = { id: "pm_1", brand: "visa", last4: "4242", expMonth: 12, expYear: 2030, isDefault: true };
+  it("refuses when payments are unconfigured", () => {
+    expect(rentalPaymentGate({ stripeEnabled: false, cardOnFileEnabled: true, hasCardOnFile: true, card }).gate).toBe("payments_unconfigured");
+  });
+  it("names card setup unavailable when the client key path is off", () => {
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: false, hasCardOnFile: true, card }).gate).toBe("card_setup_unavailable");
+  });
+  it("refuses with no card", () => {
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: false, card: null }).gate).toBe("no_card");
+  });
+  it("refuses an expired card", () => {
+    const expired = { ...card, expMonth: 1, expYear: 2020 };
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: true, card: expired, now: new Date("2026-12-15") }).gate).toBe("expired_card");
+  });
+  it("is ready with a live saved card", () => {
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: true, card }).gate).toBe("ready");
+  });
+});
+
+describe("request consent — exact figures to the cent", () => {
+  const quote = { rentalTotal: 135, deposit: 150, youngRenterFee: 0 };
+  it("builds consent naming the quote amounts", () => {
+    const c = buildRequestConsent(quote, { last4: "4242", brand: "visa" }, new Date("2026-12-15T04:00:00Z"));
+    expect(c).toMatchObject({ accepted: true, rentalTotal: 135, deposit: 150, youngRenterFee: 0, cardLast4: "4242" });
+    expect(validateRequestConsent(c, quote)).toBeNull();
+  });
+  it("refuses missing consent", () => {
+    expect(validateRequestConsent(undefined, quote)).toMatch(/Confirm the rental charge/);
+  });
+  it("refuses a tampered rental total", () => {
+    const c = buildRequestConsent(quote);
+    expect(validateRequestConsent({ ...c, rentalTotal: 1 }, quote)).toMatch(/135\.00/);
+  });
+  it("refuses a tampered deposit", () => {
+    const c = buildRequestConsent(quote);
+    expect(validateRequestConsent({ ...c, deposit: 99 }, quote)).toMatch(/150\.00/);
+  });
+  it("requires the young-renter fee to the cent when present", () => {
+    const young = { rentalTotal: 130, deposit: 250, youngRenterFee: 50 };
+    const c = buildRequestConsent(young);
+    expect(validateRequestConsent({ ...c, youngRenterFee: 0 }, young)).toMatch(/50\.00/);
+    expect(validateRequestConsent(c, young)).toBeNull();
+  });
+  it("states the consent sentence with exact money", () => {
+    expect(requestConsentText(quote)).toContain("$135.00");
+    expect(requestConsentText(quote)).toContain("$150.00");
+    expect(requestConsentText({ ...quote, youngRenterFee: 50 })).toContain("$50.00");
+  });
+});
+
+describe("driver rent consent", () => {
+  const quote = { weeklyRent: 260, weeks: 2 };
+  it("names weekly rent, weeks and total to the cent", () => {
+    const c = buildDriverRentConsent(quote, false, { last4: "1111" });
+    expect(c.rentTotal).toBe(520);
+    expect(validateDriverRentConsent(c, quote, false)).toBeNull();
+    expect(validateDriverRentConsent({ ...c, rentTotal: 519.99 }, quote, false)).toMatch(/520\.00/);
+    expect(validateDriverRentConsent({ ...c, fromEarnings: true }, quote, false)).toMatch(/earnings/);
+  });
+  it("states earnings-first wording when chosen", () => {
+    expect(driverRentConsentText({ weeklyRent: 260, weeks: 2, fromEarnings: true })).toMatch(/earnings first/);
+  });
+});
+
+describe("deposit settlement wording — release vs refund", () => {
+  it("calls a full uncaptured release a release, not a refund", () => {
+    const d = describeDepositSettlement({ deposit: 150, fromDeposit: 0, depositReleased: 150, beyondDeposit: 0, extrasTotal: 0 });
+    expect(d.holdAction).toBe("released");
+    expect(d.summary).toMatch(/released in full \(not a refund\)/);
+    expect(d.summary).not.toMatch(/\brefunded\b/i);
+  });
+  it("names a partial capture and remainder release to the cent", () => {
+    const d = describeDepositSettlement({
+      deposit: 200,
+      fromDeposit: 85,
+      depositReleased: 115,
+      beyondDeposit: 0,
+      extrasTotal: 85,
+    });
+    expect(d.holdAction).toBe("partially_captured");
+    expect(d.summary).toContain("$85.00");
+    expect(d.summary).toContain("$115.00");
+    expect(d.summary).toMatch(/released \(not a refund\)/);
+  });
+  it("names a beyond-deposit card charge separately from the hold", () => {
+    const d = describeDepositSettlement({
+      deposit: 150,
+      fromDeposit: 150,
+      depositReleased: 0,
+      beyondDeposit: 16,
+      extrasTotal: 166,
+    });
+    expect(d.chargedBeyond).toBe("$16.00");
+    expect(d.summary).toMatch(/further \$16\.00 charged/);
+  });
+  it("renter settlement line uses release language", () => {
+    const line = renterSettlementLine(
+      { extrasTotal: 85, fromDeposit: 85, depositReleased: 115, beyondDeposit: 0 },
+      200,
+    );
+    expect(line).toMatch(/Extras \$85\.00/);
+    expect(line).toMatch(/not a refund/);
+  });
+});
+
+describe("payment recovery", () => {
+  it("points a declined rental charge at card update and no hand-over", () => {
+    const m = paymentRecoveryMessage("failed", "Rental charge declined: the card answered requires_payment_method");
+    expect(m).toMatch(/Update your card/);
+    expect(m).toMatch(/not handed over/);
+  });
+  it("explains a deposit-hold decline may already have charged the rental", () => {
+    const m = paymentRecoveryMessage("charged", "Deposit hold declined: insufficient funds");
+    expect(m).toMatch(/cancel for a refund of that charge/);
+  });
+  it("keeps settlement failures on the returned car path", () => {
+    const m = paymentRecoveryMessage("failed", "Settlement failed: the renter has no card on file");
+    expect(m).toMatch(/already back/);
+  });
+});
+
+describe("captions", () => {
+  it("masks the saved card for the rental panel", () => {
+    expect(savedCardCaption({
+      id: "pm_x", brand: "mastercard", last4: "4444", expMonth: 8, expYear: 2029, isDefault: true,
+    })).toBe("Mastercard · •••• •••• •••• 4444 · exp 08/29");
+  });
+  it("states collection confirm amounts to the cent", () => {
+    expect(collectionConfirmText({ rentalTotal: "135.00", deposit: "150.00", youngRenterFee: "0.00" }))
+      .toContain("Charge rental $135.00");
+  });
+});
