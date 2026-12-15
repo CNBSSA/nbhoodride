@@ -604,6 +604,18 @@ export async function run({ base, db }) {
     stub.state.expired = false;
     await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
 
+    section("FAIL CLOSED: driver listing outage refuses request (no empty last4 soft-fail)");
+    // Stay inside the 90-day ask window so a soft-fail empty identity cannot hide behind a window refusal.
+    stub.state.outageList = true;
+    const outageDriver = await d.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(85), weeks: 1,
+      paymentConsent: driverRentPaymentConsent(260, 1, false),
+    });
+    check("driver outage refuses request with temporary-unavailable 503",
+      outageDriver.status === 503 && /temporarily unavailable/i.test(outageDriver.json?.message ?? ""),
+      JSON.stringify(outageDriver.json));
+    stub.state.outageList = false;
+
     section("CONSENTED = CHARGED: changed card before collection refuses until fresh consent");
     // Stay inside MAX_BOOK_AHEAD_DAYS (90); avoid windows used above (3,10–12,20,40,50,60,70).
     const fromCc = inDays(75), toCc = inDays(76);
