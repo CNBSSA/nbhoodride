@@ -15,6 +15,7 @@ import {
   CarouselPrevious,
   type CarouselApi,
 } from "@/components/ui/carousel";
+import { rentalGalleryCanOpen, rentalGalleryEntries } from "@shared/rentalGallery";
 import { RenderableRentalPhoto } from "@/components/rental/RenderableRentalPhoto";
 
 type Props = {
@@ -26,7 +27,8 @@ type Props = {
 };
 
 export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Props) {
-  const list = (photos ?? []).filter(Boolean);
+  const slides = rentalGalleryEntries(photos);
+  const list = slides.map((s) => s.src);
   const title = `${year} ${make} ${model}`;
   const [open, setOpen] = useState(false);
   const [api, setApi] = useState<CarouselApi>();
@@ -49,7 +51,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
     api?.scrollTo(index, true);
   }, [open, api, index]);
 
-  if (list.length === 0) {
+  if (slides.length === 0) {
     return (
       <div className="w-full h-40 rounded-md bg-muted flex items-center justify-center" data-testid={`rent-car-no-photos-${carId}`}>
         <Images className="w-8 h-8 text-muted-foreground" aria-hidden />
@@ -68,7 +70,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
       <button
         type="button"
         className="relative w-full text-left rounded-md overflow-hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={() => openAt(0)}
+        onClick={() => { if (rentalGalleryCanOpen(slides.length)) openAt(0); }}
         aria-label={list.length > 1 ? `View ${list.length} photos of ${title}` : `View photo of ${title}`}
         data-testid={`button-rent-car-photos-${carId}`}
       >
@@ -76,6 +78,8 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
           src={list[0]}
           alt={title}
           className="block w-full h-40 relative"
+          carId={carId}
+          surface="cover"
           index={1}
           total={list.length}
         />
@@ -105,14 +109,16 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
           <div className="px-2">
             <Carousel setApi={setApi} opts={{ loop: list.length > 1, startIndex: index }} className="w-full">
               <CarouselContent>
-                {list.map((src, i) => (
-                  <CarouselItem key={`${src}-${i}`}>
+                {slides.map(({ src, key, index: slideIndex, total }) => (
+                  <CarouselItem key={key}>
                     <RenderableRentalPhoto
                       src={src}
-                      alt={`${title}, photo ${i + 1} of ${list.length}`}
+                      alt={`${title}, photo ${slideIndex} of ${total}`}
                       className="block w-full h-56 sm:h-64 relative bg-muted"
-                      index={i + 1}
-                      total={list.length}
+                      carId={carId}
+                      surface="slide"
+                      index={slideIndex}
+                      total={total}
                     />
                   </CarouselItem>
                 ))}
@@ -127,18 +133,18 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
           </div>
           {list.length > 1 && (
             <div className="flex gap-2 p-3 overflow-x-auto" role="tablist" aria-label={`Thumbnails for ${title}`}>
-              {list.map((src, i) => (
+              {slides.map(({ src, key, index: slideIndex, total }, i) => (
                 <button
-                  key={`${src}-${i}`}
+                  key={key}
                   type="button"
                   role="tab"
                   aria-selected={i === index}
-                  aria-label={`Photo ${i + 1} of ${list.length}`}
+                  aria-label={`Photo ${slideIndex} of ${total}`}
                   className={`shrink-0 w-14 h-10 rounded border overflow-hidden ${i === index ? "ring-2 ring-primary" : "opacity-80"}`}
                   onClick={() => api?.scrollTo(i)}
                   data-testid={`button-rent-gallery-thumb-${carId}-${i}`}
                 >
-                  <RenderableRentalPhoto src={src} alt="" className="block w-full h-full" index={i + 1} total={list.length} />
+                  <RenderableRentalPhoto src={src} alt="" className="block w-full h-full" carId={carId} surface="thumb" index={slideIndex} total={total} />
                 </button>
               ))}
             </div>

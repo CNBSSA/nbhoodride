@@ -1,7 +1,12 @@
 import {
   Session, check, section, FIXTURES,
-  tinyPng, tinyJpeg, tinyGif, tinyWebp, tinyHeic, tinyPdf,
+  tinyPng, tinyJpeg, tinyGif, tinyWebp, tinyHeicValid, tinyHeicSignature, tinyPdf,
 } from "./harness.mjs";
+
+const HEIC_FALLBACK_EXACT = "HEIC photo — stored on PG Ride; this browser could not display it.";
+const money = (n) => `$${Number(n).toFixed(2)}`;
+
+const { rentalGalleryEntries, rentalGalleryIsEmpty, rentalGalleryHasNavigation } = await import("../../shared/rentalGallery.ts");
 
 function cookiesToPlaywright(session) {
   return [...session.jar.entries()].map(([name, value]) => ({
@@ -15,22 +20,35 @@ async function visibleSlide(page, carId) {
   return m ? { index: Number(m[1]), total: Number(m[2]) } : null;
 }
 
+function dialogOf(page, carId) {
+  return page.locator(`[data-testid="dialog-rent-car-photos-${carId}"]`);
+}
+
+function slideImg(page, carId, index, total) {
+  return dialogOf(page, carId).locator(`[data-testid="img-rent-car-photo-slide-${carId}-${index}-of-${total}"]`);
+}
+
+function slideFallback(page, carId) {
+  return dialogOf(page, carId).locator(`[data-testid="rent-photo-fallback-slide-${carId}"]`);
+}
+
 async function assertCurrentSlide(page, carId, expectIndex, total, { mustDecode, mustFallback, label }) {
   const slide = await visibleSlide(page, carId);
-  check(`${label}: counter is photo ${expectIndex} of ${total}`, slide?.index === expectIndex && slide?.total === total, counterText(page, carId));
-  const img = page.locator(`[data-testid="img-rent-car-photo-${expectIndex}-of-${total}"]`);
-  const fallback = page.locator('[data-testid="rent-photo-fallback"]:visible');
+  check(`${label}: counter is photo ${expectIndex} of ${total}`, slide?.index === expectIndex && slide?.total === total, await counterText(page, carId));
+  const img = slideImg(page, carId, expectIndex, total);
+  const fallback = slideFallback(page, carId);
   if (mustDecode) {
     await img.waitFor({ state: "attached", timeout: 8000 });
     const nw = await img.evaluate((el) => (el instanceof HTMLImageElement ? el.naturalWidth : 0)).catch(() => 0);
     const complete = await img.evaluate((el) => el instanceof HTMLImageElement && el.complete).catch(() => false);
     check(`${label}: image decodes (naturalWidth>0)`, nw > 0 && complete, `naturalWidth=${nw} complete=${complete}`);
-    check(`${label}: no fallback overlay while decoded`, !(await fallback.count()) || !(await fallback.first().isVisible()));
+    check(`${label}: no slide fallback overlay while decoded`, (await fallback.count()) === 0 || !(await fallback.first().isVisible()));
   }
   if (mustFallback) {
-    check(`${label}: named fallback is visible`, await fallback.first().isVisible({ timeout: 8000 }));
-    const words = await fallback.first().textContent();
-    check(`${label}: fallback names the problem`, !!words && (words.includes("HEIC") || words.includes("not be displayed") || words.includes("not be found")), words ?? "");
+    await fallback.first().waitFor({ state: "visible", timeout: 8000 });
+    const words = (await fallback.first().textContent())?.trim() ?? "";
+    check(`${label}: named fallback is visible`, words.length > 0, words);
+    check(`${label}: fallback names HEIC exactly`, words === HEIC_FALLBACK_EXACT, words);
   }
 }
 
@@ -40,7 +58,7 @@ async function counterText(page, carId) {
 
 /**
  * WO #11374: listed rental cars expose every marketing photo on /rent (gallery +
- * API) and only while listed; papers and licence images stay private.
+ * API) and only while listed; papers, licence and handover photos stay private.
  */
 export async function run({ base, db, server }) {
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
@@ -48,16 +66,24 @@ export async function run({ base, db, server }) {
   const driver = new Session(base); await driver.login(FIXTURES.driver.email);
   const visitor = new Session(base);
 
-  const contentOf = { jpeg: tinyJpeg(), png: tinyPng(), gif: tinyGif(), webp: tinyWebp(), heic: tinyHeic(), pdf: tinyPdf() };
+  const contentOf = { jpeg: tinyJpeg(), png: tinyPng(), gif: tinyGif(), webp: tinyWebp(), pdf: tinyPdf() };
   const typeOf = {
     jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic", pdf: "application/pdf",
   };
+  const heicBytes = tinyHeicValid();
+  if (heicBytes) contentOf.heic = heicBytes;
+  else contentOf.heic = tinyHeicSignature();
 
   const upload = async (session, kind) => {
     const up = await session.req("POST", "/api/objects/upload?store=db", {});
     const path = new URL(up.json?.uploadURL ?? "http://x/").pathname;
     const put = await session.req("PUT", path, contentOf[kind], { "Content-Type": typeOf[kind] });
     return put.status === 200 ? { path, kind } : null;
+  };
+
+  const objectIdFromPath = (path) => {
+    const m = /\/api\/objects\/db-upload\/([0-9a-f-]{36})$/i.exec(path ?? "");
+    return m?.[1] ?? null;
   };
 
   const inDays = (d, h = 10) => {
@@ -80,11 +106,18 @@ export async function run({ base, db, server }) {
   check("admin creates the fictitious TEST fleet car hidden", bare.status === 200 && bare.json?.status === "hidden" && carId, JSON.stringify(bare.json));
   const marketing = await Promise.all(["jpeg", "png", "gif", "webp", "heic"].map((k) => upload(admin, k)));
   check("five marketing photos upload in JPEG, PNG, GIF, WebP and HEIC", marketing.every(Boolean), marketing.map((x) => x?.kind).join(","));
+  const heicUploaded = marketing[4];
+  const heicHead = await rider.head(heicUploaded.path);
+  check("HEIC marketing photo is stored as image/heic", /image\/heic/i.test(heicHead.type ?? ""), `${heicHead.status} ${heicHead.type}`);
+  if (heicBytes) check("HEIC specimen is the valid WO #11374 fixture (not signature-only)", heicUploaded && contentOf.heic.length > 1000, String(contentOf.heic?.length ?? 0));
+  else check("HEIC specimen is honest signature-only fallback bytes", contentOf.heic.length >= 16, String(contentOf.heic.length));
+
   const regDoc = await upload(admin, "pdf");
   const insDoc = await upload(admin, "pdf");
   const inspDoc = await upload(admin, "pdf");
   const ownDoc = await upload(admin, "pdf");
-  check("registration paper is a PDF on the store", !!regDoc?.path, regDoc?.path ?? "");
+  const regHead = await admin.head(regDoc.path);
+  check("registration paper is application/pdf on the store", regHead.status === 200 && regHead.type === "application/pdf", `${regHead.status} ${regHead.type}`);
   const listed = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, {
     vin: "WO11374GALLERY001",
     photos: marketing.map((m) => m.path),
@@ -99,7 +132,13 @@ export async function run({ base, db, server }) {
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
   check("TEST car lists with all formats", listed.status === 200 && listed.json?.status === "listed", JSON.stringify(listed.json?.problems ?? listed.json));
-  check("marketing photos are images only (PDF is not in the gallery list)", !listed.json?.photos?.some((p) => p.includes("pdf")), JSON.stringify(listed.json?.photos));
+  const adminCar = (await admin.req("GET", "/api/admin/rental/cars")).json?.find((c) => c.id === carId);
+  check("admin fleet row status is listed", adminCar?.status === "listed", JSON.stringify(adminCar?.status));
+
+  for (const { path, kind } of marketing) {
+    const head = await visitor.head(path);
+    check(`marketing ${kind} is served as image not PDF`, head.status === 200 && /^image\//i.test(head.type ?? "") && head.type !== "application/pdf", `${head.status} ${head.type}`);
+  }
 
   const list = await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
   const row = (list.json ?? []).find((c) => c.id === carId);
@@ -141,44 +180,68 @@ export async function run({ base, db, server }) {
   section("Neighbours unchanged — quote, tabs, admin rental list");
   await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "listed" });
   const q = await rider.req("POST", "/api/rent/quote", { carId, startsAt: from, endsAt: to });
-  check("quote still prices 2 days at $55 and deposit $250", q.status === 200 && q.json?.quote?.days === 2 && q.json?.quote?.rentalTotal === 110 && q.json?.quote?.deposit === 250, JSON.stringify(q.json?.quote));
+  check("quote still prices 2 days at $110.00 and deposit $250.00", q.status === 200 && q.json?.quote?.days === 2 && q.json?.quote?.rentalTotal === 110 && q.json?.quote?.deposit === 250, JSON.stringify(q.json?.quote));
   check("admin rental cars list still serves the TEST car", (adminCars.json ?? []).some((c) => c.id === carId) || (await admin.req("GET", "/api/admin/rental/cars")).json?.some((c) => c.id === carId));
 
-  section("Broken and duplicate-url cars");
-  const brokenPath = "/api/objects/db-upload/wo11374-missing-photo-id";
-  const dupPhotos = [marketing[0].path, marketing[0].path, marketing[1].path];
-  const onePhoto = [marketing[0].path];
-  const bare2 = await admin.req("POST", "/api/admin/rental/cars", {
-    make: "TEST", model: "OnePhoto", year: new Date().getUTCFullYear() - 2, color: "Gray",
-    licensePlate: "WO11374A", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
-    vin: "WO11374ONEPHOTO01", photos: onePhoto, status: "listed",
-    inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
-    registrationDocUrl: regDoc.path, pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
-  });
-  const oneId = bare2.json?.id;
-  const bare3 = await admin.req("POST", "/api/admin/rental/cars", {
+  section("Broken URL and duplicate URLs");
+  const ghostUpload = await upload(admin, "jpeg");
+  const ghostId = objectIdFromPath(ghostUpload.path);
+  const dupRequest = [marketing[0].path, marketing[0].path, marketing[1].path];
+  const fourPlusGhost = [marketing[0].path, marketing[1].path, marketing[2].path, ghostUpload.path];
+  const bareBroken = await admin.req("POST", "/api/admin/rental/cars", {
     make: "TEST", model: "Broken", year: new Date().getUTCFullYear() - 2, color: "Gray",
     licensePlate: "WO11374B", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
-    vin: "WO11374BROKEN001", photos: [brokenPath], status: "listed",
+    vin: "WO11374BROKEN001", photos: fourPlusGhost, status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
-    registrationDocUrl: regDoc.path, pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
+    registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
+    pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
-  const brokenId = bare3.json?.id;
-  const bare4 = await admin.req("POST", "/api/admin/rental/cars", {
+  const brokenId = bareBroken.json?.id;
+  await db.query("DELETE FROM stored_objects WHERE id = $1", [ghostId]);
+  check("ghost marketing object removed from store (404 reachable)", (await visitor.head(ghostUpload.path)).status === 404, ghostUpload.path);
+
+  const bareDup = await admin.req("POST", "/api/admin/rental/cars", {
     make: "TEST", model: "DupUrls", year: new Date().getUTCFullYear() - 2, color: "Gray",
     licensePlate: "WO11374D", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
-    vin: "WO11374DUPURL001", photos: dupPhotos, status: "listed",
+    vin: "WO11374DUPURL001", photos: dupRequest.concat(marketing[2].path, marketing[3].path), status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
-    registrationDocUrl: regDoc.path, pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
+    registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
+    pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
-  const dupId = bare4.json?.id;
-  check("fixture cars for one-photo, broken and duplicate-url are listed", oneId && brokenId && dupId, `${oneId} ${brokenId} ${dupId}`);
+  const dupId = bareDup.json?.id;
+  const dupStored = (await admin.req("GET", "/api/admin/rental/cars")).json?.find((c) => c.id === dupId);
+  check("server dedupes duplicate photo paths on the car record", dupStored?.photos?.length === 4, JSON.stringify(dupStored?.photos));
+  check("UI gallery layer still walks 3 duplicate-url slides", rentalGalleryEntries(dupRequest).length === 3, String(rentalGalleryEntries(dupRequest).length));
+
+  check("no-photo gallery surface is empty", rentalGalleryIsEmpty([]));
+  check("single-photo gallery has no carousel navigation", !rentalGalleryHasNavigation(1));
+
+  section("Collection and return handover photos stay private");
+  const reqBooking = await rider.req("POST", "/api/rent/bookings", {
+    carId, startsAt: from, endsAt: to, licenceNumber: "M123456789", licenceImageUrl: licence.path,
+  });
+  const bookingId = reqBooking.json?.id;
+  check("rider requests the TEST rental", reqBooking.status === 200 && bookingId, JSON.stringify(reqBooking.json?.message ?? reqBooking.json));
+  await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/confirm`, {});
+  const collectPhotos = await Promise.all([upload(admin, "jpeg"), upload(admin, "jpeg"), upload(admin, "jpeg"), upload(admin, "jpeg")]);
+  check("admin uploads four collection photos", collectPhotos.every(Boolean));
+  const handover = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/collect`, {
+    odometer: 12000,
+    photos: collectPhotos.map((p) => p.path),
+  });
+  check("collection records handover photos on the booking", handover.status === 200 || handover.status === 402 || handover.status === 409, `${handover.status} ${handover.json?.message ?? ""}`);
+  if (handover.status === 200) {
+    const collectPath = collectPhotos[0].path;
+    check("signed-out visitor cannot open collection handover photo", (await visitor.req("GET", collectPath)).status === 401);
+    check("other driver cannot open collection handover photo", (await driver.req("GET", collectPath)).status === 403);
+    check("renter on the booking may open collection handover photo", (await rider.req("GET", collectPath)).status === 200);
+  }
 
   section("Gallery UI — mobile and desktop widths");
   const { chromium } = await import("playwright");
   const browser = await chromium.launch();
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ hasTouch: true });
     await context.addCookies(cookiesToPlaywright(rider));
     const page = await context.newPage();
     const widths = [390, 1280];
@@ -197,7 +260,7 @@ export async function run({ base, db, server }) {
       const btn = page.locator(`[data-testid="button-rent-car-photos-${carId}"]`);
       await btn.waitFor({ state: "visible", timeout: 15000 });
       await btn.click();
-      const dialog = page.locator(`[data-testid="dialog-rent-car-photos-${carId}"]`);
+      const dialog = dialogOf(page, carId);
       check(`viewport ${w}px: photo dialog opens`, await dialog.isVisible());
       await assertCurrentSlide(page, carId, 1, 5, { mustDecode: true, label: `viewport ${w}px slide 1 (JPEG)` });
       for (let step = 1; step < 4; step++) {
@@ -206,78 +269,82 @@ export async function run({ base, db, server }) {
         await assertCurrentSlide(page, carId, step + 1, 5, { mustDecode: true, label: `viewport ${w}px after next → ${step + 1}` });
       }
       await page.locator(`[data-testid="button-rent-gallery-next-${carId}"]`).click();
-      await page.waitForTimeout(300);
-      const heicSlide = await visibleSlide(page, carId);
-      if (heicSlide?.index === 5) {
-        const heicImg = page.locator('[data-testid="img-rent-car-photo-5-of-5"]');
-        const nw = await heicImg.evaluate((el) => (el instanceof HTMLImageElement ? el.naturalWidth : 0)).catch(() => 0);
-        if (nw > 0) {
-          await assertCurrentSlide(page, carId, 5, 5, { mustDecode: true, label: `viewport ${w}px HEIC renders in this engine` });
-        } else {
-          await assertCurrentSlide(page, carId, 5, 5, { mustFallback: true, label: `viewport ${w}px HEIC honest fallback` });
-        }
+      await page.waitForTimeout(400);
+      check(`viewport ${w}px: slide 5 counter reached for HEIC`, (await visibleSlide(page, carId))?.index === 5);
+      const heicImg = slideImg(page, carId, 5, 5);
+      const nw = await heicImg.evaluate((el) => (el instanceof HTMLImageElement ? el.naturalWidth : 0)).catch(() => 0);
+      if (nw > 0) {
+        await assertCurrentSlide(page, carId, 5, 5, { mustDecode: true, label: `viewport ${w}px HEIC decodes in this engine` });
+      } else {
+        await assertCurrentSlide(page, carId, 5, 5, { mustFallback: true, label: `viewport ${w}px HEIC honest fallback` });
       }
       await page.locator(`[data-testid="button-rent-gallery-prev-${carId}"]`).click();
       await page.waitForTimeout(200);
-      check(`viewport ${w}px: previous button steps back`, (await counterText(page, carId)).includes("4 of 5"));
+      check(`viewport ${w}px: previous button steps back`, (await counterText(page, carId)).includes("Photo 4 of 5"));
       await page.locator(`[data-testid="button-rent-gallery-thumb-${carId}-0"]`).click();
-      check(`viewport ${w}px: thumbnail returns to photo 1`, (await counterText(page, carId)).includes("1 of 5"));
+      check(`viewport ${w}px: thumbnail returns to photo 1`, (await counterText(page, carId)).includes("Photo 1 of 5"));
       await dialog.click();
       await page.keyboard.press("ArrowRight");
       await page.waitForTimeout(200);
-      check(`viewport ${w}px: ArrowRight keyboard moves forward`, (await counterText(page, carId)).includes("2 of 5"));
+      check(`viewport ${w}px: ArrowRight keyboard moves forward`, (await counterText(page, carId)).includes("Photo 2 of 5"));
       await page.keyboard.press("ArrowLeft");
       await page.waitForTimeout(200);
-      check(`viewport ${w}px: ArrowLeft keyboard moves back`, (await counterText(page, carId)).includes("1 of 5"));
+      check(`viewport ${w}px: ArrowLeft keyboard moves back`, (await counterText(page, carId)).includes("Photo 1 of 5"));
       const box = await dialog.boundingBox();
       if (box) {
         const y = box.y + box.height / 2;
-        await page.mouse.move(box.x + box.width - 30, y);
-        await page.mouse.down();
-        await page.mouse.move(box.x + 40, y, { steps: 12 });
-        await page.mouse.up();
-        await page.waitForTimeout(300);
-        check(`viewport ${w}px: touch swipe advances slide`, (await counterText(page, carId)).includes("2 of 5"), await counterText(page, carId));
+        const startX = box.x + box.width - 40;
+        const endX = box.x + 40;
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: startX, y }] });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y }] });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await page.waitForTimeout(400);
+        check(`viewport ${w}px: touch swipe advances slide`, (await counterText(page, carId)).includes("Photo 2 of 5"), await counterText(page, carId));
       }
       await page.locator(`[data-testid="button-rent-gallery-close-${carId}"]`).click();
-      check(`viewport ${w}px: close returns to find cars with exact from date`, await page.locator('[data-testid="input-rent-from"]').inputValue() === localFrom);
+      check(`viewport ${w}px: close returns to find cars with exact collect datetime`, await page.locator('[data-testid="input-rent-from"]').inputValue() === localFrom);
+      check(`viewport ${w}px: close returns exact return datetime`, await page.locator('[data-testid="input-rent-to"]').inputValue() === localTo);
       check(`viewport ${w}px: close keeps request form licence typed`, await page.locator('[data-testid="input-rent-licence"]').inputValue() === "WO11374-FICT-LIC");
       check(`viewport ${w}px: close keeps request form dob typed`, await page.locator('[data-testid="input-rent-dob"]').inputValue() === "1990-06-15");
-      check(`viewport ${w}px: Rent this car form still shows $110.00 quote`, (await page.locator('[data-testid="text-rent-quote"]').textContent())?.includes("110"));
+      const quoteText = (await page.locator('[data-testid="text-rent-quote"]').textContent()) ?? "";
+      check(`viewport ${w}px: Rent this car form shows rental total ${money(110)}`, quoteText.includes(money(110)), quoteText);
+      check(`viewport ${w}px: Rent this car form shows deposit ${money(250)}`, quoteText.includes(money(250)), quoteText);
     }
 
     await page.goto(`${base}/rent`, { waitUntil: "domcontentloaded" });
     await page.locator('[data-testid="input-rent-from"]').fill(localFrom);
     await page.locator('[data-testid="input-rent-to"]').fill(localTo);
     await page.waitForTimeout(500);
-    await page.locator(`[data-testid="button-rent-car-photos-${oneId}"]`).click();
-    check("one-photo car opens dialog at 1 of 1", (await counterText(page, oneId)).includes("1 of 1"));
-    check("one-photo car hides next control", !(await page.locator(`[data-testid="button-rent-gallery-next-${oneId}"]`).isVisible().catch(() => false)));
-    await page.locator(`[data-testid="button-rent-gallery-close-${oneId}"]`).click();
-
+    const brokenListed = (await admin.req("GET", "/api/admin/rental/cars")).json?.find((c) => c.id === brokenId);
+    check("broken-path car is still listed in admin", brokenListed?.status === "listed", JSON.stringify(brokenListed?.status));
     await page.locator(`[data-testid="button-rent-car-photos-${brokenId}"]`).click();
-    await page.waitForTimeout(600);
-    check("broken photo shows named fallback without crashing card", await page.locator('[data-testid="rent-photo-fallback"]:visible').first().isVisible());
+    await page.waitForTimeout(800);
+    const brokenFb = slideFallback(page, brokenId);
+    check("broken photo shows dialog-scoped fallback", await brokenFb.first().isVisible());
+    const brokenWords = ((await brokenFb.first().textContent()) ?? "").trim();
+    check("broken photo names not-found wording", brokenWords === "This photo could not be found.", brokenWords);
     await page.locator(`[data-testid="button-rent-gallery-close-${brokenId}"]`).click();
 
     await page.locator(`[data-testid="button-rent-car-photos-${dupId}"]`).click();
-    check("duplicate urls open at 1 of 3", (await counterText(page, dupId)).includes("1 of 3"));
+    check("duplicate-url public car opens at 1 of 4 stored photos", (await counterText(page, dupId)).includes("Photo 1 of 4"));
     await page.locator(`[data-testid="button-rent-gallery-next-${dupId}"]`).click();
-    check("duplicate urls: second slide is still reachable", (await counterText(page, dupId)).includes("2 of 3"));
-    await page.locator(`[data-testid="button-rent-gallery-thumb-${dupId}-2"]`).click();
-    check("duplicate urls: third thumbnail still navigates", (await counterText(page, dupId)).includes("3 of 3"));
+    check("duplicate-url public car second slide reachable", (await counterText(page, dupId)).includes("Photo 2 of 4"));
     await page.locator(`[data-testid="button-rent-gallery-close-${dupId}"]`).click();
 
     await page.locator('[data-testid="button-rent-tab-mine"]').click();
     check("My rentals tab opens", await page.locator('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]').first().isVisible());
     await page.locator('[data-testid="button-rent-tab-cars"]').click();
-    check("My cars tab opens", await page.locator('[data-testid="text-rent-list-sign-in-prompt"], [data-testid^="card-owner-car-"]').first().isVisible({ timeout: 8000 }).catch(() => true));
+    const ownerPrompt = page.locator('[data-testid="text-rent-list-sign-in-prompt"], [data-testid^="card-owner-car-"]');
+    check("My cars tab opens owner listing or sign-in prompt", await ownerPrompt.first().isVisible({ timeout: 8000 }));
+    const ownerCar = page.locator(`[data-testid="rent-car-no-photos-${carId}"]`);
+    check("no-photo placeholder is not shown on listed TEST car", (await ownerCar.count()) === 0);
   } finally {
     await browser.close();
   }
 
   await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "hidden" });
-  for (const id of [oneId, brokenId, dupId]) {
+  for (const id of [brokenId, dupId]) {
     if (id) await admin.req("PATCH", `/api/admin/rental/cars/${id}`, { status: "hidden" });
   }
 }

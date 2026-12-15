@@ -285,7 +285,14 @@ export class Session {
     });
     this.absorb(res);
     let json = null; try { json = await res.json(); } catch {}
-    return { status: res.status, json };
+    const type = res.headers.get("content-type") ?? "";
+    return { status: res.status, json, type };
+  }
+  async head(path) {
+    const headers = { "X-Forwarded-Proto": "https", Cookie: this.cookieHeader() };
+    const res = await fetch(this.base + path, { method: "HEAD", headers });
+    this.absorb(res);
+    return { status: res.status, type: res.headers.get("content-type") ?? "" };
   }
   /** Same session, raw body: for CSV and HTML responses. */
   async text(method, path) {
@@ -327,8 +334,18 @@ export function tinyGif() {
 export function tinyWebp() {
   return Buffer.from("UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAEAcQERGIiP4HAA==", "base64");
 }
-/** HEIC file signature — browsers that decode HEIC paint it; others get the named fallback. */
-export function tinyHeic() { return harnessBytes([0, 0, 0, 0x18], "ftyp", "heic"); }
+/** HEIC file signature only — upload sniff accepts it; not a decodable image (honest fallback specimen). */
+export function tinyHeicSignature() { return harnessBytes([0, 0, 0, 0x18], "ftyp", "heic"); }
+/** @deprecated use tinyHeicValid() or tinyHeicSignature() */
+export function tinyHeic() { return tinyHeicSignature(); }
+/** Valid HEIC file used when the environment provides the WO #11374 specimen. */
+export function tinyHeicValid() {
+  try {
+    return readFileSync(new URL("./fixtures/wo11374-specimen.heic", import.meta.url));
+  } catch {
+    return null;
+  }
+}
 /** A real minimal PDF. */
 export function tinyPdf() {
   return Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");

@@ -10,8 +10,17 @@ describe("rentalPhotoDisplay", () => {
     expect(rentalPhotoFormatLabel("application/pdf")).toBeNull();
   });
   it("says why a photo cannot load without breaking the card", () => {
-    expect(rentalPhotoLoadProblem("HEIC")).toMatch(/HEIC/);
+    expect(rentalPhotoLoadProblem("HEIC")).toBe(
+      "HEIC photo — stored on PG Ride; this browser could not display it.",
+    );
     expect(rentalPhotoLoadProblem(null, 403)).toMatch(/not available/);
-    expect(rentalPhotoLoadProblem(null)).toMatch(/could not be displayed/);
+    expect(rentalPhotoLoadProblem(null)).toBe("This photo could not be displayed.");
+  });
+
+  it("corrects generic decode wording once HEIC format is known (error-before-HEAD race)", () => {
+    const genericFirst = rentalPhotoLoadProblem(null);
+    const namedHeic = rentalPhotoLoadProblem("HEIC");
+    expect(genericFirst).not.toContain("HEIC photo");
+    expect(namedHeic).toContain("HEIC photo");
   });
 });
