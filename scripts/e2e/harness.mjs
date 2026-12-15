@@ -308,6 +308,17 @@ export const uniqueEmail = (tag) => `${tag}-${Date.now()}-${Math.floor(Math.rand
 export function tinyPng() {
   return Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
 }
+const harnessBytes = (...parts) => {
+  const out = [];
+  for (const p of parts) typeof p === "string" ? out.push(...Array.from(p, (c) => c.charCodeAt(0))) : out.push(...p);
+  while (out.length < 16) out.push(0);
+  return Buffer.from(out);
+};
+/** Signatures from shared/uploadTypes.test.ts — accepted rental marketing formats (WO #11374). */
+export function tinyJpeg() { return harnessBytes([0xff, 0xd8, 0xff, 0xe0]); }
+export function tinyGif() { return harnessBytes("GIF89a"); }
+export function tinyWebp() { return harnessBytes("RIFF", [0, 0, 0, 0], "WEBP"); }
+export function tinyHeic() { return harnessBytes([0, 0, 0, 0x18], "ftyp", "heic"); }
 /** A real minimal PDF. */
 export function tinyPdf() {
   return Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
