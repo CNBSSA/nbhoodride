@@ -20,8 +20,11 @@ function photoTestId(carId: string | undefined, surface: Surface | undefined, in
   return `img-rent-car-photo-${surface}-${carId}-${index}-of-${total}`;
 }
 
-function fallbackTestId(carId: string | undefined, surface: Surface | undefined) {
+function fallbackTestId(carId: string | undefined, surface: Surface | undefined, index?: number, total?: number) {
   if (!carId || !surface) return "rent-photo-fallback";
+  if (surface === "slide" && index != null && total != null) {
+    return `rent-photo-fallback-slide-${carId}-${index}-of-${total}`;
+  }
   return `rent-photo-fallback-${surface}-${carId}`;
 }
 
@@ -57,7 +60,7 @@ export function RenderableRentalPhoto({ src, alt, className, carId, surface, ind
     setProblem(rentalPhotoDecodeProblem(formatLabel, true));
   }, [imgFailed, formatLabel, httpBlocked]);
 
-  const fbId = fallbackTestId(carId, surface);
+  const fbId = fallbackTestId(carId, surface, index, total);
 
   if (httpBlocked && problem) {
     return (

@@ -15,7 +15,7 @@ import {
   CarouselPrevious,
   type CarouselApi,
 } from "@/components/ui/carousel";
-import { rentalGalleryCanOpen, rentalGalleryEntries } from "@shared/rentalGallery";
+import { rentalGalleryCanOpen, rentalGalleryEntries, rentalGalleryHasNavigation } from "@shared/rentalGallery";
 import { RenderableRentalPhoto } from "@/components/rental/RenderableRentalPhoto";
 
 type Props = {
@@ -123,7 +123,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
                   </CarouselItem>
                 ))}
               </CarouselContent>
-              {list.length > 1 && (
+              {rentalGalleryHasNavigation(slides.length) && (
                 <>
                   <CarouselPrevious className="left-1" data-testid={`button-rent-gallery-prev-${carId}`} aria-label="Previous photo" />
                   <CarouselNext className="right-1" data-testid={`button-rent-gallery-next-${carId}`} aria-label="Next photo" />
@@ -131,7 +131,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
               )}
             </Carousel>
           </div>
-          {list.length > 1 && (
+          {rentalGalleryHasNavigation(slides.length) && (
             <div className="flex gap-2 p-3 overflow-x-auto" role="tablist" aria-label={`Thumbnails for ${title}`}>
               {slides.map(({ src, key, index: slideIndex, total }, i) => (
                 <button
