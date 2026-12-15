@@ -62,9 +62,15 @@ async function counterText(page, carId) {
  * API) and only while listed; papers, licence and handover photos stay private.
  */
 export async function run({ base, db, server }) {
-  const admin = new Session(base); await admin.login(FIXTURES.admin.email);
-  const rider = new Session(base); await rider.login(FIXTURES.rider.email);
-  const driver = new Session(base); await driver.login(FIXTURES.driver.email);
+  const admin = new Session(base);
+  const adminLogin = await admin.login(FIXTURES.admin.email);
+  check("admin fixture login succeeds", adminLogin.status === 200, `${adminLogin.status}`);
+  const rider = new Session(base);
+  const riderLogin = await rider.login(FIXTURES.rider.email);
+  check("rider fixture login succeeds", riderLogin.status === 200, `${riderLogin.status}`);
+  const driver = new Session(base);
+  const driverLogin = await driver.login(FIXTURES.driver.email);
+  check("driver fixture login succeeds", driverLogin.status === 200, `${driverLogin.status}`);
   const visitor = new Session(base);
 
   const heicSignatureOnly = tinyHeicSignature();
@@ -78,9 +84,10 @@ export async function run({ base, db, server }) {
 
   const upload = async (session, kind) => {
     const up = await session.req("POST", "/api/objects/upload?store=db", {});
+    if (up.status !== 200) return null;
     const path = new URL(up.json?.uploadURL ?? "http://x/").pathname;
     const put = await session.req("PUT", path, contentOf[kind], { "Content-Type": typeOf[kind] });
-    return put.status === 200 ? { path, kind } : null;
+    return put.status === 200 ? { path, kind, postStatus: up.status, putStatus: put.status } : null;
   };
 
   const objectIdFromPath = (path) => {
@@ -180,13 +187,15 @@ export async function run({ base, db, server }) {
   check("hidden TEST car is not offered", !(gone.json ?? []).some((c) => c.id === carId));
 
   section("Neighbours unchanged — quote, tabs, admin rental list");
-  await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "listed" });
+  const relistGallery = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "listed" });
+  check("TEST car relists through admin PATCH for quote neighbour section", relistGallery.status === 200 && relistGallery.json?.status === "listed", JSON.stringify(relistGallery.json?.status));
   const q = await rider.req("POST", "/api/rent/quote", { carId, startsAt: galleryFrom, endsAt: galleryTo });
   check("quote still prices 2 days at $110.00 and deposit $250.00", q.status === 200 && q.json?.quote?.days === 2 && q.json?.quote?.rentalTotal === 110 && q.json?.quote?.deposit === 250, JSON.stringify(q.json?.quote));
   check("admin rental cars list still serves the TEST car", (adminCars.json ?? []).some((c) => c.id === carId) || (await admin.req("GET", "/api/admin/rental/cars")).json?.some((c) => c.id === carId));
 
   section("Broken URL and duplicate URLs");
   const ghostUpload = await upload(admin, "jpeg");
+  check("ghost marketing JPEG upload POST and PUT succeed", ghostUpload?.postStatus === 200 && ghostUpload?.putStatus === 200 && ghostUpload?.path, ghostUpload?.path ?? "null");
   const ghostId = objectIdFromPath(ghostUpload.path);
   const dupRequest = [marketing[0].path, marketing[0].path, marketing[1].path];
   const fourPlusGhost = [marketing[0].path, marketing[1].path, marketing[2].path, ghostUpload.path];
@@ -247,7 +256,8 @@ export async function run({ base, db, server }) {
   check("gallery car still free on gallery dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(galleryFrom)}&to=${encodeURIComponent(galleryTo)}`)).json?.some((c) => c.id === carId));
   check("handover car free on handover dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(handoverFrom)}&to=${encodeURIComponent(handoverTo)}`)).json?.some((c) => c.id === handoverCarId));
 
-  await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.rider.id}/record`, { result: "cleared" });
+  const drivingRecord = await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.rider.id}/record`, { result: "cleared" });
+  check("admin driving-record POST clears rider for handover rental", drivingRecord.status === 200, `${drivingRecord.status} ${JSON.stringify(drivingRecord.json?.message ?? drivingRecord.json?.recordStatus)}`);
   const reqBooking = await rider.req("POST", "/api/rent/bookings", {
     carId: handoverCarId, startsAt: handoverFrom, endsAt: handoverTo, licenceNumber: "WO11374-FICT-LIC", licenceImageUrl: licence.path,
   });
@@ -269,7 +279,11 @@ export async function run({ base, db, server }) {
   check("other driver cannot open collection handover photo", (await driver.req("GET", collectPath)).status === 403);
   check("renter on the booking may open collection handover photo", (await rider.req("GET", collectPath)).status === 200);
   const returnPhotos = [await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg")];
+  check("four return handover specimens upload with POST and PUT OK", returnPhotos.every((p) => p?.postStatus === 200 && p?.putStatus === 200 && p?.path), returnPhotos.map((p) => p?.path).join(","));
   const returnPaths = returnPhotos.map((p) => p.path);
+  const marketingPathsOnHandover = handMarketingPhotos.map((m) => m.path);
+  check("return handover photo paths are not the same objects as collection handover", returnPaths.every((p) => !collectPaths.includes(p)), returnPaths.join(","));
+  check("return handover photo paths are not the same objects as marketing on handover car", returnPaths.every((p) => !marketingPathsOnHandover.includes(p)), returnPaths.join(","));
   await db.query(
     `UPDATE rental_bookings SET status='collected', collected_at=NOW() - interval '2 days', starts_at=$2::timestamptz, ends_at=$3::timestamptz WHERE id=$1`,
     [bookingId, handoverFrom, handoverTo],
@@ -298,10 +312,12 @@ export async function run({ base, db, server }) {
   const ownerLogin = await owner.login(ownerEmail, "Str0ng!Pass123");
   check("owner signs in after approval", ownerLogin.status === 200, `${ownerLogin.status} ${JSON.stringify(ownerLogin.json?.message)}`);
   const ownerPhotos = [await upload(owner, "png"), await upload(owner, "png"), await upload(owner, "png"), await upload(owner, "png")];
+  check("owner marketing photo uploads POST and PUT succeed", ownerPhotos.every((p) => p?.postStatus === 200 && p?.putStatus === 200), ownerPhotos.map((p) => p?.path).join(","));
   const ownerRegDoc = await upload(owner, "pdf");
   const ownerInsDoc = await upload(owner, "pdf");
   const ownerInspDoc = await upload(owner, "pdf");
   const ownerOwnDoc = await upload(owner, "pdf");
+  check("owner paper uploads POST and PUT succeed", [ownerRegDoc, ownerInsDoc, ownerInspDoc, ownerOwnDoc].every((d) => d?.postStatus === 200 && d?.putStatus === 200 && d?.path), [ownerRegDoc, ownerInsDoc, ownerInspDoc, ownerOwnDoc].map((d) => d?.path).join(","));
   const ownerPayout = await owner.req("PUT", "/api/rent/owner-payout", { payoutMethod: "zelle", payoutDetails: ownerEmail });
   check("owner payout method is saved", ownerPayout.status === 200, `${ownerPayout.status} ${JSON.stringify(ownerPayout.json?.message)}`);
   const ownerCar = await owner.req("POST", "/api/rent/my-cars", {
