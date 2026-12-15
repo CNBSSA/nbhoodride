@@ -5,6 +5,8 @@ describe("rentalPhotoDisplay", () => {
   it("names each accepted upload format", () => {
     expect(rentalPhotoFormatLabel("image/png")).toBe("PNG");
     expect(rentalPhotoFormatLabel("image/HEIC")).toBe("HEIC");
+    expect(rentalPhotoFormatLabel("image/heic; charset=binary")).toBe("HEIC");
+    expect(rentalPhotoFormatLabel("IMAGE/JPEG; name=front.jpg")).toBe("JPEG");
     expect(rentalPhotoFormatLabel("application/pdf")).toBeNull();
   });
   it("says why a photo cannot load without breaking the card", () => {

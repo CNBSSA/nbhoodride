@@ -314,10 +314,20 @@ const harnessBytes = (...parts) => {
   while (out.length < 16) out.push(0);
   return Buffer.from(out);
 };
-/** Signatures from shared/uploadTypes.test.ts — accepted rental marketing formats (WO #11374). */
-export function tinyJpeg() { return harnessBytes([0xff, 0xd8, 0xff, 0xe0]); }
-export function tinyGif() { return harnessBytes("GIF89a"); }
-export function tinyWebp() { return harnessBytes("RIFF", [0, 0, 0, 0], "WEBP"); }
+/** Decodable 1×1 specimens for gallery journey (WO #11374). */
+export function tinyJpeg() {
+  return Buffer.from(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD3+iiigD//2Q==",
+    "base64",
+  );
+}
+export function tinyGif() {
+  return Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+}
+export function tinyWebp() {
+  return Buffer.from("UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAEAcQERGIiP4HAA==", "base64");
+}
+/** HEIC file signature — browsers that decode HEIC paint it; others get the named fallback. */
 export function tinyHeic() { return harnessBytes([0, 0, 0, 0x18], "ftyp", "heic"); }
 /** A real minimal PDF. */
 export function tinyPdf() {

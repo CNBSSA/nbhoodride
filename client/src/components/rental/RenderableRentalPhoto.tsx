@@ -17,25 +17,26 @@ type Props = {
  */
 export function RenderableRentalPhoto({ src, alt, className, index, total }: Props) {
   const [problem, setProblem] = useState<string | null>(null);
-  const [hidden, setHidden] = useState(false);
+  const [formatLabel, setFormatLabel] = useState<string | null>(null);
+  const [httpBlocked, setHttpBlocked] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setProblem(null);
-    setHidden(false);
+    setFormatLabel(null);
+    setHttpBlocked(false);
     probeRentalPhotoFormat(src).then(({ format, httpStatus }) => {
       if (cancelled) return;
+      setFormatLabel(format);
       if (httpStatus && httpStatus >= 400) {
         setProblem(rentalPhotoLoadProblem(format, httpStatus));
-        setHidden(true);
-      } else if (format === "HEIC") {
-        setProblem(rentalPhotoLoadProblem("HEIC"));
+        setHttpBlocked(true);
       }
     });
     return () => { cancelled = true; };
   }, [src]);
 
-  if (hidden && problem) {
+  if (httpBlocked && problem) {
     return (
       <div className={className} role="img" aria-label={problem} data-testid="rent-photo-fallback">
         <div className="w-full h-full min-h-[6rem] rounded-md bg-muted flex flex-col items-center justify-center gap-1 px-3 text-center">
@@ -60,7 +61,7 @@ export function RenderableRentalPhoto({ src, alt, className, index, total }: Pro
         className={`w-full h-full object-cover rounded-md ${problem ? "opacity-0" : ""}`}
         loading="lazy"
         onError={() => {
-          setProblem((prev) => prev ?? rentalPhotoLoadProblem(null));
+          setProblem((prev) => prev ?? rentalPhotoLoadProblem(formatLabel));
         }}
         data-testid={index != null && total != null ? `img-rent-car-photo-${index}-of-${total}` : undefined}
       />

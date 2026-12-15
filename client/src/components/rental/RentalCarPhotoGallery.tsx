@@ -106,7 +106,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
             <Carousel setApi={setApi} opts={{ loop: list.length > 1, startIndex: index }} className="w-full">
               <CarouselContent>
                 {list.map((src, i) => (
-                  <CarouselItem key={src}>
+                  <CarouselItem key={`${src}-${i}`}>
                     <RenderableRentalPhoto
                       src={src}
                       alt={`${title}, photo ${i + 1} of ${list.length}`}
@@ -129,7 +129,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
             <div className="flex gap-2 p-3 overflow-x-auto" role="tablist" aria-label={`Thumbnails for ${title}`}>
               {list.map((src, i) => (
                 <button
-                  key={src}
+                  key={`${src}-${i}`}
                   type="button"
                   role="tab"
                   aria-selected={i === index}
@@ -138,7 +138,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
                   onClick={() => api?.scrollTo(i)}
                   data-testid={`button-rent-gallery-thumb-${carId}-${i}`}
                 >
-                  <img src={src} alt="" className="w-full h-full object-cover" loading="lazy" />
+                  <RenderableRentalPhoto src={src} alt="" className="block w-full h-full" index={i + 1} total={list.length} />
                 </button>
               ))}
             </div>
