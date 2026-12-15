@@ -9,7 +9,7 @@
  * errors with recovery in My rentals. Deposit settlement uses release /
  * partial-capture wording — not "refund" for an uncaptured hold.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Car, Loader2 } from "lucide-react";
@@ -20,6 +20,7 @@ import { ObjectUploader } from "@/components/ObjectUploader";
 import { MyCars } from "@/components/rental/MyCars";
 import { RentalSavedCardPanel, cardSetupReturnHref, useRentalSavedCard } from "@/components/rental/RentalSavedCardPanel";
 import { apiRequest } from "@/lib/queryClient";
+import { clearRentRequestDraft, loadRentRequestDraft, saveRentRequestDraft } from "@/lib/rentalFormDraft";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags, useStripeConfig } from "@/hooks/useStripeConfig";
@@ -65,11 +66,13 @@ function RentSignInPrompt({ action }: { action: "rent" | "list" }) {
   );
 }
 
-function rentReturnPath(from: string, to: string, tab: "find" | "mine" | "cars" = "find"): string {
+function rentReturnPath(from: string, to: string, tab: "find" | "mine" | "cars" = "find", carId?: string): string {
   const q = new URLSearchParams();
   if (from) q.set("from", from);
   if (to) q.set("to", to);
   if (tab !== "find") q.set("tab", tab);
+  // Car id is not personal data — keeps the request form open after card-setup.
+  if (carId) q.set("car", carId);
   const qs = q.toString();
   return qs ? `/rent?${qs}` : "/rent";
 }
@@ -123,7 +126,8 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
     queryKey: [`/api/rent/cars?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`],
     enabled: !!fromIso && !!toIso,
   });
-  const [open, setOpen] = useState<string | null>(null);
+  const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const [open, setOpen] = useState<string | null>(params.get("car"));
   return (
     <div className="px-4 pt-4 space-y-4">
       <div className="grid grid-cols-2 gap-2">
@@ -180,11 +184,12 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
   const { data: me } = useQuery<{ renter: RenterOnFile | null; rules: string }>({ queryKey: ["/api/rent/me"] });
   const onFile = me?.renter ?? null;
   const { card, gate } = useRentalSavedCard();
-  const [licenceNumber, setLicenceNumber] = useState("");
-  const [licenceImageUrl, setLicenceImageUrl] = useState("");
-  const [dateOfBirth, setDateOfBirth] = useState("");
-  const [licenceIssuedOn, setLicenceIssuedOn] = useState("");
-  const [licenceExpiresOn, setLicenceExpiresOn] = useState("");
+  const draft = loadRentRequestDraft(car.id);
+  const [licenceNumber, setLicenceNumber] = useState(draft?.licenceNumber ?? "");
+  const [licenceImageUrl, setLicenceImageUrl] = useState(draft?.licenceImageUrl ?? "");
+  const [dateOfBirth, setDateOfBirth] = useState(draft?.dateOfBirth ?? "");
+  const [licenceIssuedOn, setLicenceIssuedOn] = useState(draft?.licenceIssuedOn ?? "");
+  const [licenceExpiresOn, setLicenceExpiresOn] = useState(draft?.licenceExpiresOn ?? "");
   const [consentAccepted, setConsentAccepted] = useState(false);
   // What is typed wins; what is on file fills the rest.
   const facts = {
@@ -200,10 +205,26 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
     queryFn: async () => (await apiRequest("POST", "/api/rent/quote", { carId: car.id, startsAt, endsAt, ...(dobForQuote ? { dateOfBirth: dobForQuote } : {}) })).json(),
     retry: false,
   });
+  // Consent resets when quote/dates/DOB/car/card change — never reuse a stale tick.
+  useEffect(() => {
+    setConsentAccepted(false);
+  }, [car.id, startsAt, endsAt, dobForQuote, q?.quote?.rentalTotal, q?.quote?.deposit, q?.quote?.youngRenterFee, card?.id, card?.last4]);
+  // Persist typed facts (not consent) so card-setup return keeps the form intact.
+  useEffect(() => {
+    saveRentRequestDraft({
+      carId: car.id,
+      licenceNumber,
+      licenceImageUrl,
+      dateOfBirth,
+      licenceIssuedOn,
+      licenceExpiresOn,
+    });
+  }, [car.id, licenceNumber, licenceImageUrl, dateOfBirth, licenceIssuedOn, licenceExpiresOn]);
   const returnTo = rentReturnPath(
     startsAt ? localInput(new Date(startsAt)) : "",
     endsAt ? localInput(new Date(endsAt)) : "",
     "find",
+    car.id,
   );
   const request = useMutation({
     mutationFn: async () => {
@@ -212,6 +233,7 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
       return (await apiRequest("POST", "/api/rent/bookings", { carId: car.id, startsAt, endsAt, ...facts, paymentConsent })).json();
     },
     onSuccess: () => {
+      clearRentRequestDraft();
       toast({ title: "Rental requested", description: "PG Ride confirms it shortly. Nothing is charged until you collect the car." });
       queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] });
       queryClient.invalidateQueries({ queryKey: ["/api/rent/me"] });

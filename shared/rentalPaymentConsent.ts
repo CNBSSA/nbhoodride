@@ -59,9 +59,14 @@ export type StoredPaymentConsent = {
   fromDeposit?: number;
   depositReleased?: number;
   beyondDeposit?: number;
+  /** Server-stamped masked identity of the card that will be / was charged. */
   cardLast4?: string;
   cardBrand?: string;
+  /** Server-stamped Stripe payment method id (shown = consented = charged). */
+  paymentMethodId?: string;
+  /** Server clock when consent / the desk record was written — never the client's. */
   acceptedAt: string;
+  /** Desk actor for collection/return records — never a stand-in for renter consent. */
   actorId?: string;
 };
 
@@ -84,13 +89,24 @@ export function isCardExpired(expMonth: number, expYear: number, now: Date = new
   return now.getTime() > end.getTime();
 }
 
-export function defaultSavedCard(methods: SavedCardSummary[], defaultId?: string | null): SavedCardSummary | null {
+/**
+ * The card that will be charged: prefer the caller's preferred id
+ * (`users.stripePaymentMethodId`) over Stripe's customer default, so the
+ * masked line shown matches what collection charges.
+ */
+export function defaultSavedCard(methods: SavedCardSummary[], preferredId?: string | null): SavedCardSummary | null {
   if (!methods.length) return null;
-  return methods.find((m) => m.id === defaultId) ?? methods.find((m) => m.isDefault) ?? methods[0] ?? null;
+  if (preferredId) {
+    const preferred = methods.find((m) => m.id === preferredId);
+    if (preferred) return preferred;
+  }
+  return methods.find((m) => m.isDefault) ?? methods[0] ?? null;
 }
 
 export function rentalPaymentGate(input: {
+  /** Secret present — server can charge a saved card. */
   stripeEnabled: boolean;
+  /** Client publishable key / setup path available — add/change card in-app. */
   cardOnFileEnabled: boolean;
   hasCardOnFile: boolean;
   card: SavedCardSummary | null;
@@ -102,10 +118,16 @@ export function rentalPaymentGate(input: {
       message: "Card payments are not set up on this deployment, so a rental cannot be requested. Nothing will be charged.",
     };
   }
+  // A valid saved card stays usable even when add/change (client key) is down.
+  const usable =
+    !!input.card && !isCardExpired(input.card.expMonth, input.card.expYear, input.now);
+  if (usable) {
+    return { gate: "ready", message: "" };
+  }
   if (!input.cardOnFileEnabled) {
     return {
       gate: "card_setup_unavailable",
-      message: "Card setup is unavailable right now. You cannot add or change a card from this app until it is restored. A saved card on file may still be used when one is present.",
+      message: "Card setup is unavailable right now. You cannot add or change a card from this app until it is restored.",
     };
   }
   if (!input.hasCardOnFile && !input.card) {
@@ -232,44 +254,84 @@ export function validateDriverRentConsent(
   return null;
 }
 
-export function storeRequestConsent(consent: RentalRequestConsent, now: Date = new Date()): StoredPaymentConsent {
+/**
+ * Persist renter consent. Amounts come from the validated consent object
+ * (already matched to the server quote); masked card identity and timestamp
+ * are always server-stamped — client last4/brand/time are never trusted.
+ */
+export function storeRequestConsent(
+  consent: RentalRequestConsent,
+  now: Date = new Date(),
+  serverCard?: { last4?: string; brand?: string; paymentMethodId?: string } | null,
+): StoredPaymentConsent {
   return {
     kind: "rental_request",
     rentalTotal: consent.rentalTotal,
     deposit: consent.deposit,
     youngRenterFee: consent.youngRenterFee,
-    cardLast4: consent.cardLast4,
-    cardBrand: consent.cardBrand,
-    acceptedAt: consent.acceptedAt || now.toISOString(),
+    ...(serverCard?.last4 ? { cardLast4: String(serverCard.last4).slice(-4) } : {}),
+    ...(serverCard?.brand ? { cardBrand: String(serverCard.brand) } : {}),
+    ...(serverCard?.paymentMethodId ? { paymentMethodId: String(serverCard.paymentMethodId) } : {}),
+    acceptedAt: now.toISOString(),
   };
 }
 
-export function storeDriverRentConsent(consent: DriverRentConsent, now: Date = new Date()): StoredPaymentConsent {
+export function storeDriverRentConsent(
+  consent: DriverRentConsent,
+  now: Date = new Date(),
+  serverCard?: { last4?: string; brand?: string; paymentMethodId?: string } | null,
+): StoredPaymentConsent {
   return {
     kind: "driver_rent_request",
     weeklyRent: consent.weeklyRent,
     weeks: consent.weeks,
     rentTotal: consent.rentTotal,
     fromEarnings: consent.fromEarnings,
-    cardLast4: consent.cardLast4,
-    cardBrand: consent.cardBrand,
-    acceptedAt: consent.acceptedAt || now.toISOString(),
+    ...(serverCard?.last4 ? { cardLast4: String(serverCard.last4).slice(-4) } : {}),
+    ...(serverCard?.brand ? { cardBrand: String(serverCard.brand) } : {}),
+    ...(serverCard?.paymentMethodId ? { paymentMethodId: String(serverCard.paymentMethodId) } : {}),
+    acceptedAt: now.toISOString(),
   };
 }
 
+
+/**
+ * Desk collection record — amounts the desk charged/held. This is never
+ * renter consent (legacy bookings may have this without a renter paymentConsent).
+ */
 export function storeCollectionConsent(
   booking: { rentalTotal: unknown; deposit: unknown; youngRenterFee?: unknown },
   actorId: string,
   now: Date = new Date(),
+  serverCard?: { last4?: string; brand?: string; paymentMethodId?: string } | null,
 ): StoredPaymentConsent {
   return {
     kind: "collection",
     rentalTotal: round2(Number(booking.rentalTotal) || 0),
     deposit: round2(Number(booking.deposit) || 0),
     youngRenterFee: round2(Number(booking.youngRenterFee) || 0),
+    ...(serverCard?.last4 ? { cardLast4: String(serverCard.last4).slice(-4) } : {}),
+    ...(serverCard?.brand ? { cardBrand: String(serverCard.brand) } : {}),
+    ...(serverCard?.paymentMethodId ? { paymentMethodId: String(serverCard.paymentMethodId) } : {}),
     acceptedAt: now.toISOString(),
     actorId,
   };
+}
+
+/** Admin/desk caption: never call a collection record "renter consent". */
+export function deskCollectionRecordCaption(consent: StoredPaymentConsent | null | undefined): string | null {
+  if (!consent || consent.kind !== "collection") return null;
+  const young = Number(consent.youngRenterFee ?? 0);
+  const youngBit = young > 0 ? ` (incl. young-renter fee ${money(young)})` : "";
+  return `Desk collection record (not renter consent): charged ${money(consent.rentalTotal)}${youngBit}, deposit hold ${money(consent.deposit)}${consent.cardLast4 ? ` on •••• ${consent.cardLast4}` : ""}.`;
+}
+
+export function renterConsentCaption(consent: StoredPaymentConsent | null | undefined): string | null {
+  if (!consent || (consent.kind !== "rental_request" && consent.kind !== "driver_rent_request")) return null;
+  if (consent.kind === "driver_rent_request") {
+    return `Driver payment consent: ${money(consent.weeklyRent)} × ${consent.weeks} week${consent.weeks === 1 ? "" : "s"} (up to ${money(consent.rentTotal)})${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
+  }
+  return `Renter payment consent: rental ${money(consent.rentalTotal)}, deposit hold ${money(consent.deposit)}${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
 }
 
 /**

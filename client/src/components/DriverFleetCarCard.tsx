@@ -6,9 +6,10 @@
  * RENTAL_ENABLED is on.
  *
  * WO #11375: shows the saved Stripe card and records consent for the weekly
- * rent amounts before the driver asks for a car.
+ * rent amounts before the driver asks for a car. Gate 1: consent checkbox is
+ * per car; form (start/weeks/earnings) survives card-setup via sessionStorage.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Car, Loader2 } from "lucide-react";
@@ -16,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { RentalSavedCardPanel, cardSetupReturnHref, useRentalSavedCard } from "@/components/rental/RentalSavedCardPanel";
+import { clearFleetRequestDraft, loadFleetRequestDraft, saveFleetRequestDraft } from "@/lib/rentalFormDraft";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { DRIVER_ASSIGNMENT_WORDS, money, type DriverAssignmentStatus } from "@shared/rental";
@@ -35,15 +37,22 @@ interface MyCar {
 const day = (s: string | null) => (s ? new Date(s).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }) : "—");
 const localInput = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
+/** Profile path with a flag so card-setup return re-opens this card. */
+function fleetReturnPath(): string {
+  return "/?fleetDraft=1";
+}
+
 export function DriverFleetCarCard() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const draft = loadFleetRequestDraft();
   const start = new Date(Date.now() + 26 * 3600_000); start.setMinutes(0, 0, 0);
-  const [from, setFrom] = useState(localInput(start));
-  const [weeks, setWeeks] = useState("1");
-  const [fromEarnings, setFromEarnings] = useState(false);
-  const [consentAccepted, setConsentAccepted] = useState(false);
+  const [open, setOpen] = useState(!!draft?.open || (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("fleetDraft") === "1"));
+  const [from, setFrom] = useState(draft?.from || localInput(start));
+  const [weeks, setWeeks] = useState(draft?.weeks || "1");
+  const [fromEarnings, setFromEarnings] = useState(!!draft?.fromEarnings);
+  // Per-car consent — ticking one car must not enable Ask on another.
+  const [consentByCar, setConsentByCar] = useState<Record<string, boolean>>({});
   const { card, gate } = useRentalSavedCard();
   const { data: mine, isLoading } = useQuery<MyCar | null>({ queryKey: ["/api/driver/fleet-car"] });
   const fromIso = from ? new Date(from).toISOString() : "";
@@ -52,6 +61,13 @@ export function DriverFleetCarCard() {
     queryKey: [`/api/driver/fleet-cars?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`],
     enabled: open && !mine && !!fromIso,
   });
+  // Reset every car's consent when weeks / earnings / start / card change.
+  useEffect(() => {
+    setConsentByCar({});
+  }, [weeks, fromEarnings, from, card?.id, card?.last4]);
+  useEffect(() => {
+    saveFleetRequestDraft({ from, weeks, fromEarnings, open });
+  }, [from, weeks, fromEarnings, open]);
   const ask = useMutation({
     mutationFn: async (carId: string) => {
       const chosen = offer?.cars.find((c) => c.id === carId);
@@ -65,7 +81,12 @@ export function DriverFleetCarCard() {
         carId, startsAt: fromIso, weeks: Number(weeks), rentFromEarnings: fromEarnings, paymentConsent,
       })).json();
     },
-    onSuccess: () => { toast({ title: "Asked for the car", description: "PG Ride confirms it shortly. Nothing is charged until you collect it." }); setOpen(false); queryClient.invalidateQueries({ queryKey: ["/api/driver/fleet-car"] }); },
+    onSuccess: () => {
+      clearFleetRequestDraft();
+      toast({ title: "Asked for the car", description: "PG Ride confirms it shortly. Nothing is charged until you collect it." });
+      setOpen(false);
+      queryClient.invalidateQueries({ queryKey: ["/api/driver/fleet-car"] });
+    },
     onError: (e: Error) => toast({ title: "Could not ask for the car", description: e.message, variant: "destructive" }),
   });
   const cancel = useMutation({
@@ -95,7 +116,7 @@ export function DriverFleetCarCard() {
             return (
               <div className="space-y-1" data-testid="fleet-payment-recovery">
                 <p className="text-xs text-destructive" data-testid="text-fleet-payment-error">{recovery}</p>
-                <Link href={cardSetupReturnHref("/")}>
+                <Link href={cardSetupReturnHref(fleetReturnPath())}>
                   <Button variant="outline" size="sm" data-testid="button-fleet-fix-card">Update card</Button>
                 </Link>
               </div>
@@ -133,7 +154,7 @@ export function DriverFleetCarCard() {
               <label className="text-xs text-muted-foreground">Collect<Input type="datetime-local" value={from} onChange={(e) => setFrom(e.target.value)} data-testid="input-fleet-from" /></label>
               <label className="text-xs text-muted-foreground">Weeks<Input type="number" min={1} max={offer?.maxWeeks ?? 12} value={weeks} onChange={(e) => setWeeks(e.target.value)} data-testid="input-fleet-weeks" /></label>
             </div>
-            <RentalSavedCardPanel returnTo="/" role="driver" />
+            <RentalSavedCardPanel returnTo={fleetReturnPath()} role="driver" />
             {offer?.terms && <p className="text-xs text-muted-foreground">{offer.terms}</p>}
             {offer?.earningsAgreement && (
               <label className="flex items-start gap-2 text-xs" data-testid="label-fleet-rent-from-earnings">
@@ -149,6 +170,7 @@ export function DriverFleetCarCard() {
                 weeks: Number(weeks) || 1,
                 fromEarnings,
               });
+              const consented = !!consentByCar[c.id];
               return (
                 <div key={c.id} className="border rounded-md p-3 space-y-2" data-testid={`row-fleet-offer-${c.id}`}>
                   <div className="flex items-center justify-between gap-2">
@@ -158,7 +180,7 @@ export function DriverFleetCarCard() {
                     </div>
                     <Button
                       size="sm"
-                      disabled={ask.isPending || gate !== "ready" || !consentAccepted}
+                      disabled={ask.isPending || gate !== "ready" || !consented}
                       onClick={() => ask.mutate(c.id)}
                       data-testid={`button-ask-fleet-car-${c.id}`}
                     >
@@ -169,8 +191,8 @@ export function DriverFleetCarCard() {
                     <input
                       type="checkbox"
                       className="mt-0.5"
-                      checked={consentAccepted}
-                      onChange={(e) => setConsentAccepted(e.target.checked)}
+                      checked={consented}
+                      onChange={(e) => setConsentByCar((prev) => ({ ...prev, [c.id]: e.target.checked }))}
                       data-testid={`checkbox-fleet-payment-consent-${c.id}`}
                     />
                     <span data-testid={`text-fleet-payment-consent-${c.id}`}>{consentLabel}</span>

@@ -34,13 +34,16 @@ describe("isCardExpired", () => {
 
 describe("rentalPaymentGate", () => {
   const card = { id: "pm_1", brand: "visa", last4: "4242", expMonth: 12, expYear: 2030, isDefault: true };
-  it("refuses when payments are unconfigured", () => {
+  it("refuses when payments are unconfigured (secret absent)", () => {
     expect(rentalPaymentGate({ stripeEnabled: false, cardOnFileEnabled: true, hasCardOnFile: true, card }).gate).toBe("payments_unconfigured");
   });
-  it("names card setup unavailable when the client key path is off", () => {
-    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: false, hasCardOnFile: true, card }).gate).toBe("card_setup_unavailable");
+  it("keeps a valid saved card usable when setup (client key) is unavailable", () => {
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: false, hasCardOnFile: true, card }).gate).toBe("ready");
   });
-  it("refuses with no card", () => {
+  it("names card setup unavailable when there is no usable card and setup is off", () => {
+    expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: false, hasCardOnFile: false, card: null }).gate).toBe("card_setup_unavailable");
+  });
+  it("refuses with no card when setup is available", () => {
     expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: false, card: null }).gate).toBe("no_card");
   });
   it("refuses an expired card", () => {
@@ -49,6 +52,16 @@ describe("rentalPaymentGate", () => {
   });
   it("is ready with a live saved card", () => {
     expect(rentalPaymentGate({ stripeEnabled: true, cardOnFileEnabled: true, hasCardOnFile: true, card }).gate).toBe("ready");
+  });
+});
+
+describe("defaultSavedCard prefers the charged id", () => {
+  const a = { id: "pm_a", brand: "visa", last4: "1111", expMonth: 1, expYear: 2030, isDefault: true };
+  const b = { id: "pm_b", brand: "mastercard", last4: "4242", expMonth: 12, expYear: 2030, isDefault: false };
+  it("picks preferred (users.stripePaymentMethodId) over Stripe default", async () => {
+    const { defaultSavedCard } = await import("./rentalPaymentConsent");
+    expect(defaultSavedCard([a, b], "pm_b")?.id).toBe("pm_b");
+    expect(defaultSavedCard([a, b], null)?.id).toBe("pm_a");
   });
 });
 
@@ -163,5 +176,33 @@ describe("captions", () => {
   it("states collection confirm amounts to the cent", () => {
     expect(collectionConfirmText({ rentalTotal: "135.00", deposit: "150.00", youngRenterFee: "0.00" }))
       .toContain("Charge rental $135.00");
+  });
+});
+
+describe("server-stamped consent never trusts client card/time", () => {
+  it("storeRequestConsent overwrites client last4/brand/time with server stamp", async () => {
+    const { storeRequestConsent, buildRequestConsent, deskCollectionRecordCaption, renterConsentCaption, storeCollectionConsent } = await import("./rentalPaymentConsent");
+    const clientish = buildRequestConsent(
+      { rentalTotal: 135, deposit: 150, youngRenterFee: 0 },
+      { last4: "9999", brand: "amex" },
+      new Date("2020-01-01T00:00:00Z"),
+    );
+    const stored = storeRequestConsent(clientish, new Date("2026-12-15T05:00:00Z"), {
+      last4: "4242", brand: "visa", paymentMethodId: "pm_e2e_rent75",
+    });
+    expect(stored.cardLast4).toBe("4242");
+    expect(stored.cardBrand).toBe("visa");
+    expect(stored.paymentMethodId).toBe("pm_e2e_rent75");
+    expect(stored.acceptedAt).toBe("2026-12-15T05:00:00.000Z");
+    expect(renterConsentCaption(stored)).toMatch(/Renter payment consent/);
+    const desk = storeCollectionConsent(
+      { rentalTotal: 135, deposit: 150, youngRenterFee: 0 },
+      "admin-1",
+      new Date("2026-12-15T06:00:00Z"),
+      { last4: "4242", brand: "visa", paymentMethodId: "pm_e2e_rent75" },
+    );
+    expect(desk.kind).toBe("collection");
+    expect(deskCollectionRecordCaption(desk)).toMatch(/Desk collection record \(not renter consent\)/);
+    expect(deskCollectionRecordCaption(desk)).not.toMatch(/Renter payment consent/);
   });
 });

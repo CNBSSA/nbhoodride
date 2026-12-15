@@ -21,10 +21,12 @@ import {
   splitFromEarnings,
 } from "@shared/rental";
 import {
+  isCardExpired,
   storeDriverRentConsent,
   validateDriverRentConsent,
   type DriverRentConsent,
 } from "@shared/rentalPaymentConsent";
+import { formatCardBrandLabel, formatCardExpiry } from "@shared/paymentMethodDisplay";
 import { intentDeclined, stripeDeclined, stripeSaidNo, stripeService } from "../stripeService";
 import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
@@ -32,6 +34,39 @@ import { RentalError, holdingBookings, verifiedPhotoList } from "./cars";
 
 const clean = (v: unknown, max = 80) => String(v ?? "").trim().slice(0, max);
 const errText = (err: any) => String(err?.message ?? err ?? "unknown error").slice(0, 300);
+
+/** Charged card identity for a driver request — same pin as renters (WO #11375). */
+async function chargedDriverCardIdentity(userId: string, now: Date) {
+  const u = await storage.getUser(userId);
+  if (!u?.stripeCustomerId || !u?.stripePaymentMethodId) {
+    throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
+  }
+  try {
+    const methods = await stripeService.listCardPaymentMethods(u.stripeCustomerId);
+    const pm = methods.find((m) => m.id === u.stripePaymentMethodId);
+    if (!pm?.card) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
+    if (isCardExpired(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0, now)) {
+      throw new RentalError(
+        `Your ${formatCardBrandLabel(pm.card.brand ?? "card")} ending ${pm.card.last4 ?? "••••"} expired ${formatCardExpiry(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0)}. Add or choose another card before asking for the car.`,
+        400,
+      );
+    }
+    return {
+      customerId: u.stripeCustomerId,
+      paymentMethodId: pm.id,
+      last4: String(pm.card.last4 ?? "").slice(-4),
+      brand: String(pm.card.brand ?? "card"),
+    };
+  } catch (err) {
+    if (err instanceof RentalError) throw err;
+    return {
+      customerId: u.stripeCustomerId,
+      paymentMethodId: u.stripePaymentMethodId,
+      last4: "",
+      brand: "",
+    };
+  }
+}
 
 async function load(id: string): Promise<DriverCarAssignment> {
   const [a] = await db.select().from(driverCarAssignments).where(eq(driverCarAssignments.id, id));
@@ -95,7 +130,7 @@ export async function requestFleetCar(driverUserId: string, body: any, now: Date
   if (!stripeService.isEnabled) {
     throw new RentalError("Card payments are not set up on this deployment, so a PG Ride car cannot be requested. Nothing will be charged.", 503);
   }
-  if (!(await driverCard(driverUserId))) throw new RentalError("Add a payment card in Profile first: the weekly rent goes on your card.");
+  const charged = await chargedDriverCardIdentity(driverUserId, now);
   const [open] = await db.select({ id: driverCarAssignments.id }).from(driverCarAssignments)
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), inArray(driverCarAssignments.status, [...ASSIGNMENT_OPEN]))).limit(1);
   if (open) throw new RentalError("You already have a PG Ride car, or a request for one. Cancel it first to ask for another.", 409);
@@ -107,7 +142,7 @@ export async function requestFleetCar(driverUserId: string, body: any, now: Date
   if (consentErr) throw new RentalError(consentErr, 400);
   const held = await holdingBookings(car.id);
   if (held.some((h) => rentalsOverlap(h, q.quote))) throw new RentalError("That car is already out for some of those days. Pick another car or another start.", 409);
-  const paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now);
+  const paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now, charged);
   const [a] = await db.insert(driverCarAssignments).values({
     carId: car.id, driverUserId, status: "requested", startsAt: q.quote.startsAt, weeks: q.quote.weeks, endsAt: q.quote.endsAt,
     weeklyRent: q.quote.weeklyRent.toFixed(2),

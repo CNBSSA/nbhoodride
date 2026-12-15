@@ -19,8 +19,11 @@ import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
 import { money, MIN_PHOTOS } from "@shared/rental";
 import {
   collectionConfirmText,
+  deskCollectionRecordCaption,
   describeDepositSettlement,
   paymentRecoveryMessage,
+  renterConsentCaption,
+  type StoredPaymentConsent,
 } from "@shared/rentalPaymentConsent";
 
 interface AdminCar {
@@ -46,6 +49,10 @@ interface AdminBooking {
   id: string; status: string; startsAt: string; endsAt: string; days: number; rentalTotal: string; deposit: string; licenceNumber: string; licenceImageUrl: string;
   youngRenterFee?: string;
   paymentStatus: string; paymentError: string | null; settlement: Record<string, number> | null; collectOdometer: number | null;
+  /** Renter request consent — absent on legacy bookings. */
+  paymentConsent?: StoredPaymentConsent | null;
+  /** Desk collection record — never labelled as renter consent. */
+  collectionConsent?: StoredPaymentConsent | null;
   car: { make: string; model: string; year: number; licensePlate: string };
 }
 
@@ -330,6 +337,15 @@ function RentalBookings() {
                 <p className="text-xs text-destructive" data-testid={`text-admin-rental-payment-error-${b.id}`}>{b.paymentError}</p>
                 <p className="text-xs text-muted-foreground">{paymentRecoveryMessage(b.paymentStatus, b.paymentError) ?? "Ask the renter to update their card in Profile, then retry. The car is not handed over until charge and deposit hold succeed."}</p>
               </div>
+            )}
+            {renterConsentCaption(b.paymentConsent) && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-renter-consent-${b.id}`}>{renterConsentCaption(b.paymentConsent)}</p>
+            )}
+            {deskCollectionRecordCaption(b.collectionConsent) && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-desk-collection-${b.id}`}>{deskCollectionRecordCaption(b.collectionConsent)}</p>
+            )}
+            {!b.paymentConsent && b.collectionConsent && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-legacy-no-renter-consent-${b.id}`}>Legacy booking: no renter payment consent on file — desk collection record only.</p>
             )}
             {b.settlement && (
               <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-settlement-${b.id}`}>

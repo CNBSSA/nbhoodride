@@ -16,11 +16,13 @@ import { db } from "../db";
 import { driverCarAssignments, rentalBookings, rentalCars, rentalRenters, type RentalBooking } from "@shared/schema";
 import { HOLDS_THE_CAR, RENTER_MAY_CANCEL, ageOn, drivingRecordCurrent, money, qualificationProblems, quoteRental, rentalsOverlap, renterProblems, settleReturn } from "@shared/rental";
 import {
+  isCardExpired,
   storeCollectionConsent,
   storeRequestConsent,
   validateRequestConsent,
   type RentalRequestConsent,
 } from "@shared/rentalPaymentConsent";
+import { formatCardBrandLabel, formatCardExpiry } from "@shared/paymentMethodDisplay";
 import { saveRenterFacts } from "./renters";
 import { intentDeclined, stripeDeclined, stripeService } from "../stripeService";
 import { storage } from "../storage";
@@ -30,6 +32,53 @@ import { RentalError, getListedCar, holdingBookings, publicCar, verifiedPhotoLis
 
 const clean = (v: unknown, max = 80) => String(v ?? "").trim().slice(0, max);
 const errText = (err: any) => String(err?.message ?? err ?? "unknown error").slice(0, 300);
+
+/**
+ * The card we will charge: `users.stripePaymentMethodId` when it is still on
+ * the Stripe customer, else refuse. Expiry is checked server-side — a client
+ * last4/brand/time is never trusted into the consent record.
+ */
+async function chargedCardIdentity(
+  userId: string,
+  now: Date,
+): Promise<{ customerId: string; paymentMethodId: string; last4: string; brand: string }> {
+  const u = await storage.getUser(userId);
+  if (!u?.stripeCustomerId || !u?.stripePaymentMethodId) {
+    throw new RentalError("Add a payment card in Profile first: the rental and the deposit go on your card at collection.");
+  }
+  if (!stripeService.isEnabled) {
+    throw new RentalError("Card payments are not set up on this deployment, so a rental cannot be requested. Nothing will be charged.", 503);
+  }
+  try {
+    const methods = await stripeService.listCardPaymentMethods(u.stripeCustomerId);
+    const pm = methods.find((m) => m.id === u.stripePaymentMethodId);
+    if (!pm?.card) {
+      throw new RentalError("Add a payment card in Profile first: the rental and the deposit go on your card at collection.");
+    }
+    if (isCardExpired(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0, now)) {
+      throw new RentalError(
+        `Your ${formatCardBrandLabel(pm.card.brand ?? "card")} ending ${pm.card.last4 ?? "••••"} expired ${formatCardExpiry(pm.card.exp_month ?? 0, pm.card.exp_year ?? 0)}. Add or choose another card before requesting.`,
+        400,
+      );
+    }
+    return {
+      customerId: u.stripeCustomerId,
+      paymentMethodId: pm.id,
+      last4: String(pm.card.last4 ?? "").slice(-4),
+      brand: String(pm.card.brand ?? "card"),
+    };
+  } catch (err) {
+    if (err instanceof RentalError) throw err;
+    // Stripe unreachable (fake e2e key, outage): the saved ids are enough to
+    // take a request; collection will fail loudly if the card cannot be charged.
+    return {
+      customerId: u.stripeCustomerId,
+      paymentMethodId: u.stripePaymentMethodId,
+      last4: "",
+      brand: "",
+    };
+  }
+}
 
 async function load(bookingId: string): Promise<RentalBooking> {
   const [b] = await db.select().from(rentalBookings).where(eq(rentalBookings.id, bookingId));
@@ -69,7 +118,8 @@ export async function requestRental(renterId: string, body: any, now: Date = new
   if (!stripeService.isEnabled) {
     throw new RentalError("Card payments are not set up on this deployment, so a rental cannot be requested. Nothing will be charged.", 503);
   }
-  if (!(await renterCard(renterId))) throw new RentalError("Add a payment card in Profile first: the rental and the deposit go on your card at collection.");
+  // Server-side card identity + expiry (shown = consented = charged).
+  const charged = await chargedCardIdentity(renterId, now);
   const renter = await saveRenterFacts(renterId, body);
   if (renter.recordStatus === "refused") throw new RentalError(`PG Ride cannot rent a car to you on your driving record${renter.recordNote ? `: ${renter.recordNote}` : "."} If your licence has changed, enter the new one.`, 403);
   const { car, quote, available } = await quoteFor(clean(body?.carId, 64), body?.startsAt, body?.endsAt, now, renter.dateOfBirth);
@@ -79,7 +129,7 @@ export async function requestRental(renterId: string, body: any, now: Date = new
   if (problems.length) throw new RentalError(problems.join(" "), 400, problems);
   if (!available) throw new RentalError("That car is already booked for some of those days. Try other dates.", 409);
   const [full] = await db.select().from(rentalCars).where(eq(rentalCars.id, car.id));
-  const paymentConsent = storeRequestConsent(body.paymentConsent as RentalRequestConsent, now);
+  const paymentConsent = storeRequestConsent(body.paymentConsent as RentalRequestConsent, now, charged);
   const [booking] = await db.insert(rentalBookings).values({
     carId: car.id, renterId, startsAt: quote.startsAt, endsAt: quote.endsAt, days: quote.days,
     dailyPrice: quote.dailyPrice.toFixed(2), youngRenterFee: quote.youngRenterFee.toFixed(2), rentalTotal: quote.rentalTotal.toFixed(2), deposit: quote.deposit.toFixed(2),
@@ -329,12 +379,18 @@ export async function collectRental(bookingId: string, actorId: string, body: an
   const out = await carIsOutFor(b);
   if (out) throw new RentalError(out, 409);
   if (!stripeService.isEnabled) throw new RentalError("Card payments are not set up on this deployment, so the deposit cannot be held. The car cannot be handed over.", 503);
-  const card = await renterCard(b.renterId);
-  if (!card) throw new RentalError("The renter has no card on file. They add one in Profile, then try again.", 409);
-  // WO #11375: collection records consent for the exact booking amounts (the
-  // desk already shows them). Without a saved request consent the hand-over
-  // still records what was charged at the desk.
-  const collectionConsent = storeCollectionConsent(b, actorId, now);
+  let charged: { customerId: string; paymentMethodId: string; last4: string; brand: string };
+  try {
+    charged = await chargedCardIdentity(b.renterId, now);
+  } catch (e: any) {
+    if (e instanceof RentalError && e.status === 400 && /expired/i.test(e.message)) throw e;
+    throw new RentalError("The renter has no card on file. They add one in Profile, then try again.", 409);
+  }
+  const card = { customerId: charged.customerId, paymentMethodId: charged.paymentMethodId };
+  // WO #11375: desk collection record (not renter consent) for the exact
+  // booking amounts charged/held. Legacy bookings without renter paymentConsent
+  // still get this desk record only.
+  const collectionConsent = storeCollectionConsent(b, actorId, now, charged);
 
   let chargeIntentId = b.chargeIntentId;
   try {

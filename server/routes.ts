@@ -5982,12 +5982,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Stripe card payment routes
   app.get('/api/payment/config', (_req, res) => {
-    const enabled = stripeService.isEnabled && !!process.env.VITE_STRIPE_PUBLIC_KEY;
+    // WO #11375 Gate 1: secret absent ≠ client-key/setup unavailable.
+    // `enabled` = server can charge a saved card (secret present).
+    // `cardOnFileEnabled` = in-app add/change via Elements (secret + publishable key).
+    const secretPresent = stripeService.isEnabled;
+    const clientKeyPresent = !!process.env.VITE_STRIPE_PUBLIC_KEY;
+    const cardOnFileEnabled = secretPresent && clientKeyPresent;
     res.json({
-      enabled,
-      // Top-up is stored value — only offered when the wallet feature is on.
-      topUpEnabled: enabled && featureFlags.walletEnabled,
-      cardOnFileEnabled: enabled,
+      enabled: secretPresent,
+      // Top-up needs Elements (publishable key) as well as the wallet flag.
+      topUpEnabled: cardOnFileEnabled && featureFlags.walletEnabled,
+      cardOnFileEnabled,
       // Lean-mode flags so the client can hide the wallet / driver / equity UI.
       walletEnabled: featureFlags.walletEnabled,
       driverMarketplaceEnabled: featureFlags.driverMarketplaceEnabled,
@@ -6089,8 +6094,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const defaultFromStripe = await stripeService.retrieveCustomerDefaultPaymentMethodId(
         user.stripeCustomerId,
       );
-      const defaultPaymentMethodId =
-        defaultFromStripe ?? user.stripePaymentMethodId ?? stripeMethods[0]?.id ?? null;
+      // WO #11375 Gate 1: shown = consented = charged. Prefer the id we charge
+      // (`users.stripePaymentMethodId`) over Stripe's customer default when both exist.
+      const chargedPaymentMethodId =
+        (user.stripePaymentMethodId && stripeMethods.some((pm) => pm.id === user.stripePaymentMethodId)
+          ? user.stripePaymentMethodId
+          : null)
+        ?? (defaultFromStripe && stripeMethods.some((pm) => pm.id === defaultFromStripe)
+          ? defaultFromStripe
+          : null)
+        ?? stripeMethods[0]?.id
+        ?? null;
+      const defaultPaymentMethodId = chargedPaymentMethodId;
 
       const methods: SavedCardSummary[] = stripeMethods.map((pm) => {
         const card = pm.card;
@@ -6109,6 +6124,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         hasPaymentMethod: methods.length > 0 || !!user.stripePaymentMethodId,
         methods,
         defaultPaymentMethodId,
+        chargedPaymentMethodId,
       });
     } catch (error: any) {
       // Everything after the user lookup is a Stripe call: when Stripe is

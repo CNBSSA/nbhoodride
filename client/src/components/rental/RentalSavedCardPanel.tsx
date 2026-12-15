@@ -30,11 +30,18 @@ export function useRentalSavedCard() {
     retry: false,
   });
   const methods = paymentMethods?.methods ?? [];
-  const card = defaultSavedCard(methods, paymentMethods?.defaultPaymentMethodId ?? null);
+  // Prefer the charged id (users.stripePaymentMethodId) so shown = charged.
+  const preferredId =
+    (paymentMethods as { chargedPaymentMethodId?: string | null } | undefined)?.chargedPaymentMethodId
+    ?? paymentMethods?.defaultPaymentMethodId
+    ?? null;
+  const card = defaultSavedCard(methods, preferredId);
   const hasCardOnFile = !!(paymentMethods?.hasPaymentMethod || card);
+  const stripeEnabled = !!stripeConfig?.enabled;
+  const cardOnFileEnabled = !!stripeConfig?.cardOnFileEnabled;
   const { gate, message } = rentalPaymentGate({
-    stripeEnabled: !!stripeConfig?.enabled,
-    cardOnFileEnabled: !!stripeConfig?.cardOnFileEnabled,
+    stripeEnabled,
+    cardOnFileEnabled,
     hasCardOnFile,
     card,
   });
@@ -45,8 +52,8 @@ export function useRentalSavedCard() {
       ? ((error as Error)?.message || "Payments are temporarily unavailable. Try again in a few minutes.")
       : message,
     isLoading: configLoading || methodsLoading,
-    stripeEnabled: !!stripeConfig?.enabled,
-    cardOnFileEnabled: !!stripeConfig?.cardOnFileEnabled,
+    stripeEnabled,
+    cardOnFileEnabled,
   };
 }
 
@@ -63,9 +70,11 @@ export function RentalSavedCardPanel({
   returnTo: string;
   role?: "renter" | "driver";
 }) {
-  const { card, gate, message, isLoading } = useRentalSavedCard();
+  const { card, gate, message, isLoading, cardOnFileEnabled } = useRentalSavedCard();
   const setupHref = cardSetupReturnHref(returnTo);
   const changeLabel = card ? "Change card" : "Add a card";
+  // Add/change needs the publishable-key path; a usable saved card can still request.
+  const setupBlocked = !cardOnFileEnabled || gate === "card_setup_unavailable";
 
   if (isLoading) {
     return (
@@ -88,6 +97,11 @@ export function RentalSavedCardPanel({
                   ? "Weekly rent uses this saved card at collection (unless you pay from earnings first)."
                   : "This saved card is used at collection for the rental charge and the deposit hold."}
               </p>
+              {!cardOnFileEnabled && (
+                <p className="text-xs text-muted-foreground" data-testid="text-rental-setup-unavailable">
+                  Add or change card is unavailable right now; this saved card can still be used.
+                </p>
+              )}
             </>
           )}
           {gate === "ready" && !card && (
@@ -102,18 +116,30 @@ export function RentalSavedCardPanel({
         </div>
       </div>
       {gate !== "payments_unconfigured" && (
-        <Link href={setupHref}>
+        setupBlocked ? (
           <Button
             type="button"
             variant="outline"
             size="sm"
             className="w-full"
             data-testid="button-rental-change-card"
-            disabled={gate === "card_setup_unavailable" && !card}
+            disabled
           >
-            {gate === "card_setup_unavailable" && !card ? "Card setup unavailable" : changeLabel}
+            Card setup unavailable
           </Button>
-        </Link>
+        ) : (
+          <Link href={setupHref}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="w-full"
+              data-testid="button-rental-change-card"
+            >
+              {changeLabel}
+            </Button>
+          </Link>
+        )
       )}
     </div>
   );
