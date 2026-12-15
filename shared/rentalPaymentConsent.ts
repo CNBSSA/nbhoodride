@@ -426,8 +426,8 @@ export function paymentRecoveryMessage(paymentStatus: string | null | undefined,
   const err = String(paymentError ?? "").trim();
   const status = String(paymentStatus ?? "");
   if (!err && status !== "failed") return null;
-  if (/saved card changed since you consented/i.test(err) || /Confirm the rental charge and deposit hold again/i.test(err)) {
-    return `${err} After you choose the card in Payment Methods, confirm it here so collection charges the card you agreed to.`;
+  if (/saved card changed since you consented/i.test(err) || /Confirm the rental charge and deposit hold again/i.test(err) || /Confirm the weekly rent again/i.test(err)) {
+    return `${err} After you choose the card in Payment Methods, tap Confirm card here so the charge uses the card you agreed to.`;
   }
   if (/Deposit hold declined/i.test(err)) {
     return `${err} Update your card in Payment Methods, confirm the new card on this rental if it changed, then ask PG Ride to try collection again. The rental charge may already be on the card; cancel for a refund of that charge if you are not collecting.`;
@@ -436,21 +436,27 @@ export function paymentRecoveryMessage(paymentStatus: string | null | undefined,
     return `${err || "The rental could not be charged."} Update your card in Payment Methods, confirm the new card on this rental if it changed, then ask PG Ride to try collection again. The car was not handed over.`;
   }
   if (/Settlement failed/i.test(err)) {
-    return `${err} Update your card if needed; PG Ride retries the settlement from Admin. The car is already back.`;
+    return `${err} Update your card if needed, confirm it here (Confirm card) if it changed, then PG Ride retries the settlement from Admin. The car is already back.`;
   }
-  if (status === "failed" || err) {
-    return `${err || "A payment step failed."} Update your card in Payment Methods if it has changed, then contact PG Ride.`;
+  if (/Return charge failed/i.test(err)) {
+    return `${err} Update your card if needed, confirm it here if it changed, then PG Ride retries the return charge from Admin.`;
+  }
+  if (status === "failed" || status === "due" || err) {
+    return `${err || "A payment step failed."} Update your card in Payment Methods if it has changed, confirm it here if asked, then contact PG Ride.`;
   }
   return null;
 }
 
-/** True when My rentals should offer "Confirm card" (fresh consent) for this error. */
+/** True when My rentals / fleet card should offer "Confirm card" (fresh consent) for this error. */
 export function needsFreshPaymentConsent(paymentError: string | null | undefined): boolean {
   const err = String(paymentError ?? "");
   return /saved card changed since you consented/i.test(err)
     || /Confirm the rental charge and deposit hold again/i.test(err)
+    || /Confirm the weekly rent again/i.test(err)
     || /Rental charge declined/i.test(err)
-    || /Deposit hold declined/i.test(err);
+    || /Deposit hold declined/i.test(err)
+    || /Settlement failed/i.test(err)
+    || /Return charge failed/i.test(err);
 }
 
 /** Masked line for a saved card panel (brand · •••• 4242 · exp). */

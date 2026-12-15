@@ -334,7 +334,9 @@ function MyRentals() {
         const settleLine = (r.status === "closed" || r.status === "returned")
           ? renterSettlementLine(r.settlement, r.deposit)
           : "";
-        const canConfirmCard = (r.status === "requested" || r.status === "confirmed")
+        // WO #11375 cure 3: Confirm card also on returned rentals still settling
+        // (beyond-deposit / failed settlement) — not only before collection.
+        const canConfirmCard = (r.status === "requested" || r.status === "confirmed" || r.status === "returned")
           && needsFreshPaymentConsent(r.paymentError);
         return (
           <Card key={r.id} data-testid={`card-my-rental-${r.id}`}>

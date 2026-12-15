@@ -36,7 +36,7 @@ const errText = (err: any) => String(err?.message ?? err ?? "unknown error").sli
 const STRIPE_TEMP_UNAVAILABLE =
   "Payments are temporarily unavailable. Please try again in a few minutes. Nothing was charged.";
 const FRESH_CONSENT_NEEDED =
-  "Your saved card changed since you consented. Confirm the rental charge and deposit hold again for the card that will be charged (My rentals → confirm card), then PG Ride can collect.";
+  "Your saved card changed since you consented. Confirm the rental charge and deposit hold again for the card that will be charged (My rentals → Confirm card), then PG Ride can collect or settle what is still owed.";
 
 type ChargedCard = { customerId: string; paymentMethodId: string; last4: string; brand: string };
 
@@ -225,10 +225,21 @@ export async function listRenterBookings(renterId: string) {
   return rows.map(({ b, c }) => ({ ...renterView(b), car: publicCar(c) }));
 }
 
-/** A booking as its renter sees it: no payment ids. */
+/** Drop Stripe payment-method id from a consent object (renter never needs it). */
+function consentWithoutPaymentMethodId(consent: unknown): unknown {
+  if (!consent || typeof consent !== "object") return consent;
+  const { paymentMethodId: _omit, ...rest } = consent as Record<string, unknown>;
+  return rest;
+}
+
+/** A booking as its renter sees it: no payment ids (intents or consented PM). */
 export function renterView(b: RentalBooking) {
   const { chargeIntentId, depositIntentId, beyondDepositIntentId, ...rest } = b;
-  return rest;
+  return {
+    ...rest,
+    paymentConsent: consentWithoutPaymentMethodId(rest.paymentConsent),
+    collectionConsent: consentWithoutPaymentMethodId(rest.collectionConsent),
+  };
 }
 
 export async function listAllBookings() {
@@ -623,11 +634,18 @@ export async function settleRental(bookingId: string): Promise<RentalBooking> {
 }
 
 /**
- * Fresh payment consent for a replacement card (WO #11375 cure 2).
+ * Fresh payment consent for a replacement card (WO #11375 cure 3).
  * After a decline or a card change, the renter confirms the same booking
  * amounts on the card that will now be charged. Amounts stay to the cent;
- * nothing is charged here. Only requested/confirmed (not yet collected).
+ * nothing is charged here.
+ *
+ * Allowed while money can still move on this booking:
+ *   - requested / confirmed (collection not yet done)
+ *   - returned with settlement still open (paymentStatus failed, or beyond
+ *     deposit still uncharged) so recovery can complete after a failed settle
  */
+const RENTER_CONSENT_REFRESH_STATUSES = ["requested", "confirmed", "returned"] as const;
+
 export async function refreshRentalPaymentConsent(
   bookingId: string,
   renterId: string,
@@ -636,8 +654,15 @@ export async function refreshRentalPaymentConsent(
 ): Promise<RentalBooking> {
   const b = await load(bookingId);
   if (b.renterId !== renterId) throw new RentalError("Booking not found.", 404);
-  if (b.status !== "requested" && b.status !== "confirmed") {
-    throw new RentalError("Payment consent can only be updated before the car is collected.", 409);
+  if (!(RENTER_CONSENT_REFRESH_STATUSES as readonly string[]).includes(b.status)) {
+    throw new RentalError("Payment consent can only be updated while collection or settlement can still charge this rental.", 409);
+  }
+  if (b.status === "returned") {
+    const settleOpen = b.paymentStatus === "failed"
+      || (Number((b.settlement as any)?.beyondDeposit ?? 0) > 0 && !b.beyondDepositIntentId);
+    if (!settleOpen) {
+      throw new RentalError("This returned rental has nothing left to charge; payment consent cannot be updated.", 409);
+    }
   }
   const quote = {
     rentalTotal: b.rentalTotal,
@@ -654,7 +679,7 @@ export async function refreshRentalPaymentConsent(
     updatedAt: now,
   }).where(and(
     eq(rentalBookings.id, bookingId),
-    inArray(rentalBookings.status, ["requested", "confirmed"]),
+    inArray(rentalBookings.status, [...RENTER_CONSENT_REFRESH_STATUSES]),
   )).returning();
   if (!updated) throw new RentalError("This rental changed just now. Refresh and try again.", 409);
   return updated;

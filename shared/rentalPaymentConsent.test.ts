@@ -177,9 +177,16 @@ describe("payment recovery", () => {
     const m = paymentRecoveryMessage("charged", "Deposit hold declined: insufficient funds");
     expect(m).toMatch(/cancel for a refund of that charge/);
   });
-  it("keeps settlement failures on the returned car path", () => {
+  it("keeps settlement failures on the returned car path and names Confirm card", () => {
     const m = paymentRecoveryMessage("failed", "Settlement failed: the renter has no card on file");
     expect(m).toMatch(/already back/);
+    expect(m).toMatch(/Confirm card/);
+  });
+  it("needsFreshPaymentConsent covers settlement and return-charge recovery", async () => {
+    const { needsFreshPaymentConsent } = await import("./rentalPaymentConsent");
+    expect(needsFreshPaymentConsent("Settlement failed: Your saved card changed since you consented.")).toBe(true);
+    expect(needsFreshPaymentConsent("Return charge failed: Your saved card changed since you consented.")).toBe(true);
+    expect(needsFreshPaymentConsent("Confirm the weekly rent again for the card that will be charged")).toBe(true);
   });
 });
 

@@ -9,7 +9,7 @@
  * rent amounts before the driver asks for a car. Gate 1: consent checkbox is
  * per car; form (start/weeks/earnings) survives card-setup via sessionStorage.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Car, Loader2 } from "lucide-react";
@@ -24,6 +24,7 @@ import { DRIVER_ASSIGNMENT_WORDS, money, type DriverAssignmentStatus } from "@sh
 import {
   buildDriverRentConsent,
   driverRentConsentText,
+  needsFreshPaymentConsent,
   paymentRecoveryMessage,
 } from "@shared/rentalPaymentConsent";
 
@@ -52,10 +53,9 @@ export function DriverFleetCarCard() {
   const [weeks, setWeeks] = useState(draft?.weeks || "1");
   const [fromEarnings, setFromEarnings] = useState(!!draft?.fromEarnings);
   // Per-car consent — ticking one car must not enable Ask on another.
-  // Restore car ticked before card-setup (cure 2).
-  const [consentByCar, setConsentByCar] = useState<Record<string, boolean>>(
-    () => (draft?.carId ? { [draft.carId]: true } : {}),
-  );
+  // Cure 3: restore the car after card-setup, but NEVER silently re-tick consent
+  // after a card change — the driver must tick again.
+  const [consentByCar, setConsentByCar] = useState<Record<string, boolean>>({});
   const [draftCarId, setDraftCarId] = useState<string | undefined>(draft?.carId);
   const { card, gate } = useRentalSavedCard();
   const { data: mine, isLoading } = useQuery<MyCar | null>({ queryKey: ["/api/driver/fleet-car"] });
@@ -65,10 +65,15 @@ export function DriverFleetCarCard() {
     queryKey: [`/api/driver/fleet-cars?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`],
     enabled: open && !mine && !!fromIso,
   });
-  // Reset every car's consent when weeks / earnings / start / card change.
+  // Skip the mount run so restoring from/weeks/earnings/card does not wipe draftCarId.
+  const skipConsentReset = useRef(true);
   useEffect(() => {
+    if (skipConsentReset.current) {
+      skipConsentReset.current = false;
+      return;
+    }
+    // Amounts or card changed: require a fresh tick. Keep the car on card-only change.
     setConsentByCar({});
-    setDraftCarId(undefined);
   }, [weeks, fromEarnings, from, card?.id, card?.last4]);
   useEffect(() => {
     saveFleetRequestDraft({ from, weeks, fromEarnings, open, carId: draftCarId });
@@ -104,6 +109,22 @@ export function DriverFleetCarCard() {
     onSuccess: (a: any) => { toast({ title: a?.rentFromEarningsAgreedAt ? "Rent comes from your earnings first" : "Rent goes on your card", description: "From the next week not yet charged." }); queryClient.invalidateQueries({ queryKey: ["/api/driver/fleet-car"] }); },
     onError: (e: Error) => toast({ title: "Could not save that", description: e.message, variant: "destructive" }),
   });
+  const confirmFleetCard = useMutation({
+    mutationFn: async () => {
+      if (!mine) throw new Error("No PG Ride car to confirm a card for.");
+      const paymentConsent = buildDriverRentConsent(
+        { weeklyRent: mine.weeklyRent, weeks: mine.weeks },
+        !!mine.rentFromEarningsAgreedAt,
+        card,
+      );
+      return (await apiRequest("POST", "/api/driver/fleet-car/payment-consent", { paymentConsent })).json();
+    },
+    onSuccess: () => {
+      toast({ title: "Card confirmed", description: "PG Ride can charge the card you just confirmed." });
+      queryClient.invalidateQueries({ queryKey: ["/api/driver/fleet-car"] });
+    },
+    onError: (e: Error) => toast({ title: "Could not confirm card", description: e.message, variant: "destructive" }),
+  });
 
   if (isLoading) return null;
   if (mine) {
@@ -118,12 +139,26 @@ export function DriverFleetCarCard() {
           {(() => {
             const recovery = paymentRecoveryMessage(mine.paymentStatus, mine.paymentError);
             if (!recovery) return null;
+            const canConfirm = needsFreshPaymentConsent(mine.paymentError);
             return (
               <div className="space-y-1" data-testid="fleet-payment-recovery">
                 <p className="text-xs text-destructive" data-testid="text-fleet-payment-error">{recovery}</p>
-                <Link href={cardSetupReturnHref(fleetReturnPath())}>
-                  <Button variant="outline" size="sm" data-testid="button-fleet-fix-card">Update card</Button>
-                </Link>
+                <div className="flex flex-wrap gap-2">
+                  <Link href={cardSetupReturnHref(fleetReturnPath())}>
+                    <Button variant="outline" size="sm" data-testid="button-fleet-fix-card">Update card</Button>
+                  </Link>
+                  {canConfirm && (
+                    <Button
+                      variant="default"
+                      size="sm"
+                      disabled={confirmFleetCard.isPending || !card}
+                      onClick={() => confirmFleetCard.mutate()}
+                      data-testid="button-fleet-confirm-card"
+                    >
+                      Confirm card
+                    </Button>
+                  )}
+                </div>
               </div>
             );
           })()}
