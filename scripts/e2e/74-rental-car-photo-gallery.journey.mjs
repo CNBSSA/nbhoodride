@@ -122,6 +122,10 @@ export async function run({ base, db, server }) {
   const insDoc = await upload(admin, "pdf");
   const inspDoc = await upload(admin, "pdf");
   const ownDoc = await upload(admin, "pdf");
+  check("fleet registration paper upload POST and PUT succeed with store path", regDoc?.postStatus === 200 && regDoc?.putStatus === 200 && Boolean(regDoc?.path), regDoc?.path ?? "null");
+  check("fleet insurance paper upload POST and PUT succeed with store path", insDoc?.postStatus === 200 && insDoc?.putStatus === 200 && Boolean(insDoc?.path), insDoc?.path ?? "null");
+  check("fleet inspection paper upload POST and PUT succeed with store path", inspDoc?.postStatus === 200 && inspDoc?.putStatus === 200 && Boolean(inspDoc?.path), inspDoc?.path ?? "null");
+  check("fleet ownership paper upload POST and PUT succeed with store path", ownDoc?.postStatus === 200 && ownDoc?.putStatus === 200 && Boolean(ownDoc?.path), ownDoc?.path ?? "null");
   const regHead = await admin.head(regDoc.path);
   check("registration paper is application/pdf on the store", regHead.status === 200 && regHead.type === "application/pdf", `${regHead.status} ${regHead.type}`);
   const listed = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, {
@@ -453,8 +457,11 @@ export async function run({ base, db, server }) {
     await ownerBrowser.close();
   }
 
-  await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "hidden" });
-  for (const id of [brokenId, dupId, handoverCarId, ownerCarId]) {
-    if (id) await admin.req("PATCH", `/api/admin/rental/cars/${id}`, { status: "hidden" });
+  const finalHideGallery = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "hidden" });
+  check("final cleanup PATCH hides TEST gallery car", finalHideGallery.status === 200 && finalHideGallery.json?.status === "hidden", JSON.stringify(finalHideGallery.json?.status));
+  for (const [label, id] of [["broken-path", brokenId], ["duplicate-url", dupId], ["handover", handoverCarId], ["owner no-photo", ownerCarId]]) {
+    if (!id) continue;
+    const hid = await admin.req("PATCH", `/api/admin/rental/cars/${id}`, { status: "hidden" });
+    check(`final cleanup PATCH hides ${label} fleet car`, hid.status === 200 && hid.json?.status === "hidden", JSON.stringify(hid.json?.status));
   }
 }
