@@ -18,50 +18,61 @@ const runVitest = () => {
   return { code: r.status ?? 1, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
 };
 
+const summarize = (out, code) => {
+  const lines = out.split("\n").filter((l) =>
+    /FAIL |✓ |× |failed|passed|skipped|Test Files|Tests |Error:|AssertionError|ECONNREFUSED|expected|received/i.test(l),
+  );
+  return `exit=${code}; ${lines.slice(0, 24).join(" | ")}`;
+};
+
 const legs = [
   {
-    name: "gate: approved eligibility always false",
+    name: "gate: approved eligibility always false (p.approvalStatus)",
     file: "shared/driverLicenceReuse.ts",
-    mutate: (s) => s.replace(
-      "if (profile.approvalStatus !== \"approved\") return { eligible: false, reason: \"unapproved\" };",
-      "if (true) return { eligible: false, reason: \"unapproved\" }; // MUTATION",
-    ),
+    old: "if (p.approvalStatus !== \"approved\") return { eligible: false, reason: \"unapproved\" };",
+    new: "if (true) return { eligible: false, reason: \"unapproved\" }; // MUTATION",
     expect: "FAIL",
   },
   {
-    name: "gate: suspended treated as eligible",
+    name: "gate: suspended treated as eligible (p.isSuspended)",
     file: "shared/driverLicenceReuse.ts",
-    mutate: (s) => s.replace(
-      "if (profile.isSuspended) return { eligible: false, reason: \"suspended\" };",
-      "if (false && profile.isSuspended) return { eligible: false, reason: \"suspended\" }; // MUTATION",
-    ),
+    old: "if (p.isSuspended) return { eligible: false, reason: \"suspended\" };",
+    new: "if (false && p.isSuspended) return { eligible: false, reason: \"suspended\" }; // MUTATION",
     expect: "FAIL",
   },
   {
     name: "path shape: accept any non-empty string",
     file: "shared/driverLicenceReuse.ts",
-    mutate: (s) => s.replace(
-      "if (!text) return null;\n  let pathname: string;",
-      "if (!text) return null;\n  if (text) return `/api/objects/db-upload/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee`; // MUTATION\n  let pathname: string;",
-    ),
+    old: "if (!text) return null;\n  let pathname: string;",
+    new: "if (!text) return null;\n  if (text) return `/api/objects/db-upload/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee`; // MUTATION\n  let pathname: string;",
+    expect: "FAIL",
+  },
+  {
+    name: "usableLicenceNumber: truncate then validate (reintroduces Keith overlong bug)",
+    file: "shared/driverLicenceReuse.ts",
+    old: "const n = String(raw ?? \"\").trim().toUpperCase();\n  if (n.length > 20) return null;\n  return /^[A-Z0-9-]{4,20}$/.test(n) ? n : null;",
+    new: "const n = String(raw ?? \"\").trim().toUpperCase().slice(0, 20); // MUTATION truncate\n  return /^[A-Z0-9-]{4,20}$/.test(n) ? n : null;",
     expect: "FAIL",
   },
   {
     name: "saveRenterFacts: skip driver fallback block",
     file: "server/rental/renters.ts",
-    mutate: (s) => s.replace(
-      "if (needNumberFallback || needImageFallback) {\n    try {\n      reused = await resolveReusableDriverLicence(userId);",
-      "if (needNumberFallback || needImageFallback) {\n    try {\n      reused = null; // MUTATION skip save reuse\n      if (false) reused = await resolveReusableDriverLicence(userId);",
-    ),
+    old: "if (needNumberFallback || needImageFallback) {\n    try {\n      reused = await resolveReusableDriverLicence(userId);",
+    new: "if (needNumberFallback || needImageFallback) {\n    try {\n      reused = null; // MUTATION skip save reuse\n      if (false) reused = await resolveReusableDriverLicence(userId);",
     expect: "FAIL",
   },
   {
     name: "renterSelfPayload: never surface driver licence",
     file: "server/rental/renters.ts",
-    mutate: (s) => s.replace(
-      "export async function renterSelfPayload(userId: string): Promise<SelfView | null> {\n  const existing = await getRenter(userId);\n  const view = renterSelfView(existing) as SelfView | null;\n  if (view?.licenceImageUrl) return view;\n\n  let reused: { licenceImageUrl: string; licenceNumber: string | null } | null = null;\n  try {\n    reused = await resolveReusableDriverLicence(userId);",
-      "export async function renterSelfPayload(userId: string): Promise<SelfView | null> {\n  const existing = await getRenter(userId);\n  const view = renterSelfView(existing) as SelfView | null;\n  if (view?.licenceImageUrl) return view;\n\n  let reused: { licenceImageUrl: string; licenceNumber: string | null } | null = null;\n  try {\n    reused = null; // MUTATION hide driver licence on me\n    if (false) reused = await resolveReusableDriverLicence(userId);",
-    ),
+    old: "export async function renterSelfPayload(userId: string): Promise<SelfView | null> {\n  const existing = await getRenter(userId);\n  const view = renterSelfView(existing) as SelfView | null;\n  if (view?.licenceImageUrl) return view;\n\n  let reused: { licenceImageUrl: string; licenceNumber: string | null } | null = null;\n  try {\n    reused = await resolveReusableDriverLicence(userId);",
+    new: "export async function renterSelfPayload(userId: string): Promise<SelfView | null> {\n  const existing = await getRenter(userId);\n  const view = renterSelfView(existing) as SelfView | null;\n  if (view?.licenceImageUrl) return view;\n\n  let reused: { licenceImageUrl: string; licenceNumber: string | null } | null = null;\n  try {\n    reused = null; // MUTATION hide driver licence on me\n    if (false) reused = await resolveReusableDriverLicence(userId);",
+    expect: "FAIL",
+  },
+  {
+    name: "renterSelfPayload: swallow all errors (reintroduces Keith catch-all bug)",
+    file: "server/rental/renters.ts",
+    old: "} catch (err) {\n    // Named unusable-licence RentalError only: leave me without an image so the\n    // UI asks for a re-upload; booking will name the reason via saveRenterFacts.\n    // Database / non-rental errors must propagate (Keith Gate 1).\n    if (err instanceof RentalError) return view;\n    throw err;\n  }",
+    new: "} catch {\n    // MUTATION swallow everything including DB errors\n    return view;\n  }",
     expect: "FAIL",
   },
   {
@@ -86,9 +97,22 @@ const results = [];
 for (const leg of legs) {
   const abs = path.join(root, leg.file);
   const original = readFileSync(abs, "utf8");
-  const mutated = leg.mutate(original);
+  let mutated;
+  if (typeof leg.mutate === "function") {
+    mutated = leg.mutate(original);
+  } else {
+    if (!original.includes(leg.old)) {
+      results.push({ name: leg.name, expect: leg.expect, actual: "ERROR", ok: false, detail: "mutation target string not found in source" });
+      console.log(`BAD ${leg.name}: expect ${leg.expect} got ERROR`);
+      console.log(`  mutation target string not found in source`);
+      continue;
+    }
+    mutated = original.replace(leg.old, leg.new);
+  }
   if (mutated === original) {
-    results.push({ ...leg, actual: "ERROR", detail: "mutation did not change source" });
+    results.push({ name: leg.name, expect: leg.expect, actual: "ERROR", ok: false, detail: "mutation did not change source" });
+    console.log(`BAD ${leg.name}: expect ${leg.expect} got ERROR`);
+    console.log(`  mutation did not change source`);
     continue;
   }
   writeFileSync(abs, mutated);
@@ -96,8 +120,7 @@ for (const leg of legs) {
   try {
     const { code, out } = runVitest();
     actual = code === 0 ? "PASS" : "FAIL";
-    const m = out.match(/Test Files\s+(\d+) failed.*?(\d+) passed|Tests\s+(\d+) failed.*?(\d+) passed|FAIL\s+|passed \((\d+)\)/s);
-    detail = `exit=${code}; ${out.split("\n").filter((l) => /FAIL|failed|passed|Test Files|Tests /.test(l)).slice(0, 8).join(" | ")}`;
+    detail = summarize(out, code);
   } finally {
     writeFileSync(abs, original);
     const verify = readFileSync(abs, "utf8");
@@ -116,6 +139,7 @@ for (const leg of legs) {
 const final = runVitest();
 console.log(`\nRESTORE PROOF: vitest exit=${final.code}`);
 console.log(final.out.split("\n").filter((l) => /Test Files|Tests /.test(l)).join("\n"));
+console.log(summarize(final.out, final.code));
 
 const failedLegs = results.filter((r) => !r.ok);
 const summary = {

@@ -89,10 +89,12 @@ export async function renterSelfPayload(userId: string): Promise<SelfView | null
   let reused: { licenceImageUrl: string; licenceNumber: string | null } | null = null;
   try {
     reused = await resolveReusableDriverLicence(userId);
-  } catch {
-    // Unusable on-file image: leave me without an image so the UI asks for a
-    // re-upload; booking will name the reason via saveRenterFacts.
-    return view;
+  } catch (err) {
+    // Named unusable-licence RentalError only: leave me without an image so the
+    // UI asks for a re-upload; booking will name the reason via saveRenterFacts.
+    // Database / non-rental errors must propagate (Keith Gate 1).
+    if (err instanceof RentalError) return view;
+    throw err;
   }
   if (!reused) return view;
 

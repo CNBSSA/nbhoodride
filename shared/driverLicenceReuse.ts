@@ -43,7 +43,9 @@ export function dbUploadLicencePath(raw: unknown): string | null {
 
 /** Licence number shape used by rental renters (A–Z, 0–9, hyphen; 4–20). */
 export function usableLicenceNumber(raw: unknown): string | null {
-  const n = String(raw ?? "").trim().toUpperCase().slice(0, 20);
+  // Refuse overlong input outright — never truncate then validate (Keith Gate 1).
+  const n = String(raw ?? "").trim().toUpperCase();
+  if (n.length > 20) return null;
   return /^[A-Z0-9-]{4,20}$/.test(n) ? n : null;
 }
 

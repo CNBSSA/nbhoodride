@@ -91,6 +91,10 @@ export async function run({ base, db }) {
       // no licenceImageUrl — reuse
     });
     check("approved driver books with no licenceImageUrl", booked.status === 200 && booked.json?.licenceImageUrl === approved.licence, JSON.stringify(booked.json?.message ?? booked.json));
+    // Specimen money to the cent, once: 2 × $40.00 = $80.00 rental, $250.00 deposit, young fee $0.00.
+    check("specimen rental total is exactly $80.00 (2 × $40.00)", booked.json?.rentalTotal === "80.00" && booked.json?.days === 2, JSON.stringify({ days: booked.json?.days, rentalTotal: booked.json?.rentalTotal, dailyPrice: booked.json?.dailyPrice }));
+    check("specimen deposit is exactly $250.00", booked.json?.deposit === "250.00", JSON.stringify(booked.json?.deposit));
+    check("specimen young-renter fee is exactly $0.00 (age ≥ 25)", String(booked.json?.youngRenterFee ?? "0.00") === "0.00", JSON.stringify(booked.json?.youngRenterFee));
     check("licence path is not among the car gallery photos", !(photos ?? []).includes(booked.json?.licenceImageUrl), JSON.stringify(photos));
     const pub = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
     const car = (pub.json ?? []).find((c) => c.id === carId);
@@ -135,6 +139,18 @@ export async function run({ base, db }) {
     await admin.req("POST", `/api/admin/rental/renters/${approved.id}/record`, { result: "cleared" });
     const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${okAsk.json?.id}/confirm`);
     check("after clearance, confirm works", confirmed.status === 200 && confirmed.json?.status === "confirmed", `${confirmed.status} ${confirmed.json?.message}`);
+    check("confirmed specimen still pins $80.00 / $250.00 / $0.00 young fee", confirmed.json?.rentalTotal === "80.00" && confirmed.json?.deposit === "250.00" && String(confirmed.json?.youngRenterFee ?? "0.00") === "0.00", JSON.stringify({ rentalTotal: confirmed.json?.rentalTotal, deposit: confirmed.json?.deposit, youngRenterFee: confirmed.json?.youngRenterFee }));
+    // Collect neighbour through the shared harness Stripe stub pattern: Stripe is
+    // armed with a fake key and no STRIPE_API_BASE_FOR_TESTS, so the API is
+    // unreachable — the same safe boundary journey 30 proves. Successful collect
+    // (charge $80.00 + hold $250.00 once) is unexecuted here; journey 56 covers
+    // successful collect under an in-process Stripe stub.
+    const handPhotos = [await upload(admin), await upload(admin), await upload(admin), await upload(admin)];
+    const collectBoundary = await admin.req("POST", `/api/admin/rental/bookings/${okAsk.json?.id}/collect`, { odometer: 10000, photos: handPhotos });
+    check("collect boundary: unreachable Stripe refuses hand-over with charge failure (402)", collectBoundary.status === 402 && /could not be charged/i.test(collectBoundary.json?.message ?? ""), `${collectBoundary.status} ${collectBoundary.json?.message}`);
+    const afterCollect = await admin.req("GET", "/api/admin/rental/bookings");
+    const stillConfirmed = (afterCollect.json ?? []).find((b) => b.id === okAsk.json?.id);
+    check("collect left booking confirmed — successful collect ($80.00 charge + $250.00 hold once) unexecuted in shared harness (no STRIPE_API_BASE_FOR_TESTS); journey 56 covers success under in-process Stripe stub", stillConfirmed?.status === "confirmed", JSON.stringify({ status: stillConfirmed?.status, collect: collectBoundary.status }));
     await approved.session.req("POST", `/api/rent/bookings/${okAsk.json?.id}/cancel`, {});
 
     section("Suspended / unapproved / no-image keep the normal upload path");
@@ -194,11 +210,12 @@ export async function run({ base, db }) {
     check("My rentals lists their request", mine.status === 200 && (mine.json ?? []).some((b) => b.id === ordBook.json?.id), JSON.stringify((mine.json ?? []).length));
     await ordinary.session.req("POST", `/api/rent/bookings/${ordBook.json?.id}/cancel`, {});
 
-    section("Neighbours: rider application / fleet cars / admin collect door untouched in spirit");
+    section("Neighbours: rider application / fleet cars / admin doors");
     // Rider signup path (no driver): already covered by ordinary specimen.
-    // Fleet-car request still requires a driver licence on the profile (separate door).
+    // This fleet car was listed without weeklyDriverRent, so it is not offered
+    // to drivers — exact expected outcome (not a soft !== 500).
     const fleetAsk = await approved.session.req("POST", "/api/driver/fleet-car/request", { carId, weeks: 1, startsAt: inDays(30) });
-    check("fleet-car request door still answers (404 off or 4xx/2xx on) without removing the feature", fleetAsk.status !== 500, `${fleetAsk.status}`);
+    check("fleet-car request for a car with no weeklyDriverRent is 404 not offered to drivers", fleetAsk.status === 404 && /not offered to drivers/i.test(fleetAsk.json?.message ?? ""), `${fleetAsk.status} ${fleetAsk.json?.message}`);
     // Admin bookings list still returns the cleared driver's prior rows shape.
     const all = await admin.req("GET", "/api/admin/rental/bookings");
     check("admin bookings list still loads", all.status === 200 && Array.isArray(all.json), `${all.status}`);

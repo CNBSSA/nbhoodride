@@ -8,66 +8,87 @@ import { DRIVER_LICENCE_REUPLOAD_MESSAGE } from "@shared/driverLicenceReuse";
 
 const LICENCE_PATH = "/api/objects/db-upload/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const OTHER_PATH = "/api/objects/db-upload/ffffffff-ffff-4fff-8fff-ffffffffffff";
+const FOREIGN_PATH = "/api/objects/db-upload/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const PDF_PATH = "/api/objects/db-upload/cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const BAD_TYPE_PATH = "/api/objects/db-upload/dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 const state = vi.hoisted(() => ({
   renterRows: [] as any[],
   profile: null as any,
-  verified: vi.fn(async (raw: unknown, ownerUserId: string) => {
+  /** path → { ownerUserId, contentType } — ownership/content-type bite independently of shape. */
+  objects: {} as Record<string, { ownerUserId: string; contentType: string }>,
+  /** When set, db.select for driver_profiles throws this (non-rental) error. */
+  dbBoom: null as Error | null,
+  verified: vi.fn(async (raw: unknown, ownerUserId: string, opts: { allowPdf?: boolean; what: string }) => {
     const text = String(raw ?? "").trim();
-    if (!text) throw Object.assign(new Error("The licence photo did not upload. Try again."), { name: "RentalError", status: 400 });
-    if (String(raw).includes("not-yours")) {
-      throw Object.assign(new Error("That licence photo is not yours."), { name: "RentalError", status: 403 });
+    if (!text) throw Object.assign(new Error(`The ${opts.what} did not upload. Try again.`), { name: "RentalError", status: 400 });
+    let pathname = text;
+    try { pathname = new URL(text, "http://pgride.local").pathname; } catch { /* keep */ }
+    const m = /^\/api\/objects\/db-upload\/([0-9a-f-]{36})$/i.exec(pathname);
+    if (!m) throw Object.assign(new Error(`That ${opts.what} is not a file PG Ride uploaded.`), { name: "RentalError", status: 400 });
+    const path = `/api/objects/db-upload/${m[1]}`;
+    const obj = state.objects[path];
+    if (!obj) throw Object.assign(new Error(`The ${opts.what} did not upload. Try again.`), { name: "RentalError", status: 400 });
+    if (obj.ownerUserId !== ownerUserId) {
+      throw Object.assign(new Error(`That ${opts.what} is not yours.`), { name: "RentalError", status: 403 });
     }
-    if (String(raw).includes("legacy")) {
-      throw Object.assign(new Error("That licence photo is not a file PG Ride uploaded."), { name: "RentalError", status: 400 });
+    const ok = /^image\/(jpeg|png|webp|heic|gif)$/i.test(obj.contentType)
+      || (opts.allowPdf && obj.contentType === "application/pdf");
+    if (!ok) {
+      throw Object.assign(
+        new Error(`The ${opts.what} must be a photo${opts.allowPdf ? " or a PDF" : ""}.`),
+        { name: "RentalError", status: 400 },
+      );
     }
-    const path = text.startsWith("http") ? new URL(text).pathname : text;
     return path;
   }),
 }));
 
 vi.mock("../db", () => {
+  const rowsFor = (tableName: string) => {
+    if (tableName === "driver_profiles") return state.profile ? [state.profile] : [];
+    if (tableName === "rental_renters") return state.renterRows;
+    return [];
+  };
   const selectFrom = (tableName: string) => {
-    const chain: any = {
-      where: () => chain,
-      limit: async () => {
-        if (tableName === "driver_profiles") return state.profile ? [state.profile] : [];
-        if (tableName === "rental_renters") return state.renterRows;
-        return [];
-      },
-      orderBy: () => chain,
-      innerJoin: () => chain,
-      then: undefined,
-    };
-    // drizzle's await db.select().from().where() — make where() thenable for getRenter
-    chain.where = ( cond?: unknown) => {
-      const rows = tableName === "driver_profiles"
-        ? (state.profile ? [state.profile] : [])
-        : tableName === "rental_renters" ? state.renterRows : [];
+    const makeTerminal = () => {
+      if (state.dbBoom && tableName === "driver_profiles") {
+        const boom: any = {
+          limit: async () => { throw state.dbBoom!; },
+          orderBy: () => boom,
+          innerJoin: () => boom,
+          then: (onFulfilled: any, onRejected: any) =>
+            Promise.resolve().then(() => { throw state.dbBoom!; }).then(onFulfilled, onRejected),
+        };
+        return boom;
+      }
+      const rows = rowsFor(tableName);
       const out: any = Promise.resolve(rows);
       out.limit = async () => rows;
       out.orderBy = () => out;
       out.innerJoin = () => out;
       return out;
     };
+    const chain: any = {
+      where: () => makeTerminal(),
+      limit: async () => {
+        if (state.dbBoom && tableName === "driver_profiles") throw state.dbBoom;
+        return rowsFor(tableName);
+      },
+      orderBy: () => chain,
+      innerJoin: () => chain,
+    };
     return chain;
   };
   return {
     db: {
-      select: (shape?: any) => ({
+      select: () => ({
         from: (table: any) => {
-          const name = table?.name ?? table?.[Symbol.for("drizzle:Name")] ?? "";
-          // Tables are objects; detect by column presence / known refs.
           const cols = table;
-          if (cols?.approvalStatus || cols?.licenseImageUrl) return selectFrom("driver_profiles");
-          if (cols?.licenceImageUrl && cols?.recordStatus) return selectFrom("rental_renters");
-          if (cols?.userId && cols?.dateOfBirth) return selectFrom("rental_renters");
-          // Fallback: look at getTableName if available
-          const tn = typeof table === "object" && table && "_[name]" in Object(table) ? "" : "";
-          void tn; void shape;
-          // Heuristic: driverProfiles has licenseImageUrl (US spelling)
           const keys = cols ? Object.keys(cols) : [];
-          if (keys.includes("licenseImageUrl") || keys.includes("approvalStatus")) return selectFrom("driver_profiles");
+          if (keys.includes("licenseImageUrl") || keys.includes("approvalStatus") || cols?.approvalStatus || cols?.licenseImageUrl) {
+            return selectFrom("driver_profiles");
+          }
           return selectFrom("rental_renters");
         },
       }),
@@ -118,17 +139,16 @@ vi.mock("./cars", async () => {
   }
   return {
     RentalError,
-    verifiedStorePath: (raw: unknown, ownerUserId: string, opts: any) => {
-      const text = String(raw ?? "").trim();
-      if (!text) throw new RentalError(`The ${opts.what} did not upload. Try again.`);
-      if (/not-yours/i.test(text)) throw new RentalError(`That ${opts.what} is not yours.`, 403);
-      if (/legacy|arbitrary|s3:/i.test(text) || !/^\/api\/objects\/db-upload\//.test(text) && !text.includes("db-upload")) {
-        // Match production: non-db-upload fails verifiedStorePath
-        if (!/\/api\/objects\/db-upload\/[0-9a-f-]{36}/i.test(text)) {
-          throw new RentalError(`That ${opts.what} is not a file PG Ride uploaded.`);
+    verifiedStorePath: async (raw: unknown, ownerUserId: string, opts: any) => {
+      try {
+        return await state.verified(raw, ownerUserId, opts);
+      } catch (err: any) {
+        if (err?.name === "RentalError") {
+          const e = new RentalError(err.message, err.status ?? 400);
+          throw e;
         }
+        throw err;
       }
-      return state.verified(raw, ownerUserId);
     },
   };
 });
@@ -142,9 +162,20 @@ const facts = {
   licenceExpiresOn: "2035-01-15",
 };
 
+function seedOwnedLicence(owner = "driver-1", path = LICENCE_PATH, contentType = "image/png") {
+  state.objects[path] = { ownerUserId: owner, contentType };
+}
+
 beforeEach(() => {
   state.renterRows = [];
   state.profile = null;
+  state.dbBoom = null;
+  state.objects = {};
+  seedOwnedLicence("driver-1", LICENCE_PATH, "image/png");
+  seedOwnedLicence("rider-1", OTHER_PATH, "image/png");
+  seedOwnedLicence("other-user", FOREIGN_PATH, "image/png");
+  seedOwnedLicence("driver-1", PDF_PATH, "application/pdf");
+  seedOwnedLicence("driver-1", BAD_TYPE_PATH, "text/html");
   state.verified.mockClear();
 });
 
@@ -153,10 +184,12 @@ describe("resolveReusableDriverLicence", () => {
     expect(await resolveReusableDriverLicence("rider-1")).toBeNull();
   });
 
-  it("returns null when suspended or unapproved", async () => {
-    state.profile = { approvalStatus: "approved", isSuspended: true, licenseImageUrl: LICENCE_PATH, licenseNumber: "D111" };
+  it("returns null when suspended or unapproved or no image", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: true, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1111" };
     expect(await resolveReusableDriverLicence("d1")).toBeNull();
-    state.profile = { approvalStatus: "pending", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D111" };
+    state.profile = { approvalStatus: "pending", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1111" };
+    expect(await resolveReusableDriverLicence("d1")).toBeNull();
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: "", licenseNumber: "D1111" };
     expect(await resolveReusableDriverLicence("d1")).toBeNull();
   });
 
@@ -168,21 +201,42 @@ describe("resolveReusableDriverLicence", () => {
     });
   });
 
-  it("names a re-upload when the profile image is legacy/arbitrary", async () => {
-    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: "https://cdn.example/licence.jpg", licenseNumber: "D1111" };
-    await expect(resolveReusableDriverLicence("driver-1")).rejects.toMatchObject({
-      message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+  it("reuses a PDF licence when content-type is application/pdf", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: PDF_PATH, licenseNumber: "DPDF1" };
+    await expect(resolveReusableDriverLicence("driver-1")).resolves.toEqual({
+      licenceImageUrl: PDF_PATH,
+      licenceNumber: "DPDF1",
     });
   });
 
-  it("names a re-upload when ownership fails", async () => {
-    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: `${LICENCE_PATH}?not-yours=1`, licenseNumber: "D1111" };
-    // Path shape passes; verifiedStorePath sees not-yours in the string via our stub when raw includes not-yours
-    state.profile.licenseImageUrl = "/api/objects/db-upload/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee-not-yours";
-    // uuid shape fails → reupload message from shape gate
+  it("names a re-upload when the profile image is legacy/arbitrary (not malformed ownership)", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: "https://cdn.example/licence.jpg", licenseNumber: "D1111" };
     await expect(resolveReusableDriverLicence("driver-1")).rejects.toMatchObject({
       message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+      status: 400,
     });
+  });
+
+  it("names a re-upload when a valid foreign-owned db-upload fails ownership (not shape)", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: FOREIGN_PATH, licenseNumber: "D1111" };
+    await expect(resolveReusableDriverLicence("driver-1")).rejects.toMatchObject({
+      message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+      status: 403,
+    });
+  });
+
+  it("names a re-upload when content type is wrong (HTML stored as licence)", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: BAD_TYPE_PATH, licenseNumber: "D1111" };
+    await expect(resolveReusableDriverLicence("driver-1")).rejects.toMatchObject({
+      message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+      status: 400,
+    });
+  });
+
+  it("propagates a non-rental database error", async () => {
+    state.dbBoom = new Error("ECONNREFUSED postgres");
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1111" };
+    await expect(resolveReusableDriverLicence("driver-1")).rejects.toThrow(/ECONNREFUSED postgres/);
   });
 });
 
@@ -195,22 +249,40 @@ describe("saveRenterFacts — approved driver upload waived", () => {
     expect(row.dateOfBirth).toBe("1990-01-15");
   });
 
-  it("still collects missing DOB / issued / expiry once", async () => {
+  it("still collects missing DOB once", async () => {
     state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D987654321" };
-    await expect(saveRenterFacts("driver-1", { licenceNumber: "D987654321" })).rejects.toMatchObject({
-      message: expect.stringMatching(/date of birth/i),
-    });
-    await expect(saveRenterFacts("driver-1", { ...facts, licenceIssuedOn: undefined, dateOfBirth: "1990-01-15", licenceExpiresOn: "2035-01-15" })).rejects.toMatchObject({
-      message: expect.stringMatching(/first issued/i),
+    await expect(saveRenterFacts("driver-1", {
+      licenceIssuedOn: "2010-03-01", licenceExpiresOn: "2035-01-15",
+    })).rejects.toMatchObject({ message: expect.stringMatching(/date of birth/i) });
+  });
+
+  it("still collects missing issued once", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D987654321" };
+    await expect(saveRenterFacts("driver-1", {
+      dateOfBirth: "1990-01-15", licenceExpiresOn: "2035-01-15",
+    })).rejects.toMatchObject({ message: expect.stringMatching(/first issued/i) });
+  });
+
+  it("still collects missing expiry once", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D987654321" };
+    await expect(saveRenterFacts("driver-1", {
+      dateOfBirth: "1990-01-15", licenceIssuedOn: "2010-03-01",
+    })).rejects.toMatchObject({ message: expect.stringMatching(/licence expires/i) });
+  });
+
+  it("overlong licence number is refused (not truncated then accepted)", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "ABCD1234567890EFGHIJ1" };
+    await expect(saveRenterFacts("driver-1", { ...facts })).rejects.toMatchObject({
+      message: expect.stringMatching(/licence number/i),
     });
   });
 
   it("suspended and unapproved keep the normal upload refusal", async () => {
-    state.profile = { approvalStatus: "approved", isSuspended: true, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1" };
+    state.profile = { approvalStatus: "approved", isSuspended: true, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1234" };
     await expect(saveRenterFacts("driver-1", { ...facts, licenceNumber: "D1234" })).rejects.toMatchObject({
       message: expect.stringMatching(/licence photo did not upload/i),
     });
-    state.profile = { approvalStatus: "rejected", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1" };
+    state.profile = { approvalStatus: "rejected", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1234" };
     await expect(saveRenterFacts("driver-1", { ...facts, licenceNumber: "D1234" })).rejects.toMatchObject({
       message: expect.stringMatching(/licence photo did not upload/i),
     });
@@ -237,6 +309,14 @@ describe("saveRenterFacts — approved driver upload waived", () => {
     state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: "s3://bucket/legacy-licence", licenseNumber: "D9999" };
     await expect(saveRenterFacts("driver-1", { ...facts })).rejects.toMatchObject({
       message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+    });
+  });
+
+  it("foreign-owned valid db-upload is a named re-upload for ownership", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: FOREIGN_PATH, licenseNumber: "D9999" };
+    await expect(saveRenterFacts("driver-1", { ...facts })).rejects.toMatchObject({
+      message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+      status: 403,
     });
   });
 });
@@ -266,6 +346,18 @@ describe("renterSelfPayload — /api/rent/me shape", () => {
     const me = await renterSelfPayload("driver-1");
     expect(me?.licenceImageUrl).toBe(OTHER_PATH);
     expect(me?.licenceReuse).toBeUndefined();
+  });
+
+  it("unusable licence RentalError is swallowed on me (no image); booking names it", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: "https://cdn.example/legacy.jpg", licenseNumber: "D1" };
+    const me = await renterSelfPayload("driver-1");
+    expect(me).toBeNull();
+  });
+
+  it("non-rental database error propagates from renterSelfPayload (never swallowed)", async () => {
+    state.dbBoom = new Error("ECONNREFUSED postgres");
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: LICENCE_PATH, licenseNumber: "D1111" };
+    await expect(renterSelfPayload("driver-1")).rejects.toThrow(/ECONNREFUSED postgres/);
   });
 
   it("renterSelfView still hides refusal notes unless refused", () => {
