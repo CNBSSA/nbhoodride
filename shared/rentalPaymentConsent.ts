@@ -48,19 +48,57 @@ export type DriverRentConsent = {
   acceptedAt?: string;
 };
 
+/**
+ * Fresh consent for a returned rental whose settlement is still open
+ * (WO #11375 cure 4). Names the exact extras still chargeable — not the
+ * original rental/deposit quote.
+ */
+export type SettlementRecoveryConsent = {
+  accepted: true;
+  extrasTotal: number;
+  fromDeposit: number;
+  depositReleased: number;
+  /** Still owed on the card beyond the deposit hold. */
+  beyondDeposit: number;
+  cardLast4?: string;
+  cardBrand?: string;
+  acceptedAt?: string;
+};
+
+/**
+ * Fresh consent for an ended driver assignment that still owes a return /
+ * damage charge (WO #11375 cure 4). Names the exact owed total and the
+ * earnings/card split that will be taken — not the weekly rent quote.
+ */
+export type DriverReturnConsent = {
+  accepted: true;
+  damageAmount: number;
+  lateCharge: number;
+  owedTotal: number;
+  fromEarnings: number;
+  fromCard: number;
+  cardLast4?: string;
+  cardBrand?: string;
+  acceptedAt?: string;
+};
+
 export type StoredPaymentConsent = {
-  kind: "rental_request" | "driver_rent_request" | "collection" | "return_settlement";
+  kind: "rental_request" | "driver_rent_request" | "collection" | "return_settlement" | "driver_return";
   rentalTotal?: number;
   deposit?: number;
   youngRenterFee?: number;
   weeklyRent?: number;
   weeks?: number;
   rentTotal?: number;
-  fromEarnings?: boolean;
+  fromEarnings?: boolean | number;
   extrasTotal?: number;
   fromDeposit?: number;
   depositReleased?: number;
   beyondDeposit?: number;
+  damageAmount?: number;
+  lateCharge?: number;
+  owedTotal?: number;
+  fromCard?: number;
   /** Server-stamped masked identity of the card that will be / was charged. */
   cardLast4?: string;
   cardBrand?: string;
@@ -318,6 +356,224 @@ export function storeDriverRentConsent(
   };
 }
 
+/** Settlement figures a returned booking still needs consent for (cure 4). */
+export type SettlementStillOwed = {
+  extrasTotal: number;
+  fromDeposit: number;
+  depositReleased: number;
+  beyondDeposit: number;
+};
+
+export function settlementStillOwed(
+  settlement: Record<string, unknown> | null | undefined,
+  deposit: unknown,
+): SettlementStillOwed {
+  const extrasTotal = round2(Number(settlement?.extrasTotal) || 0);
+  const fromDeposit = round2(Number(settlement?.fromDeposit) || 0);
+  const beyondDeposit = round2(Number(settlement?.beyondDeposit) || 0);
+  const depositN = round2(Number(deposit) || 0);
+  const depositReleased = settlement?.depositReleased != null
+    ? round2(Number(settlement.depositReleased) || 0)
+    : round2(Math.max(0, depositN - fromDeposit));
+  return { extrasTotal, fromDeposit, depositReleased, beyondDeposit };
+}
+
+export function settlementRecoveryConsentText(owed: SettlementStillOwed): string {
+  const holdBit = owed.fromDeposit > 0
+    ? `${money(owed.fromDeposit)} captured from the deposit hold, ${money(owed.depositReleased)} released (not a refund)`
+    : `deposit hold ${money(owed.depositReleased)} released in full (not a refund)`;
+  if (owed.beyondDeposit > 0) {
+    return `I agree that PG Ride will charge the remaining ${money(owed.beyondDeposit)} for evidenced extras (${money(owed.extrasTotal)} total; ${holdBit}) to my saved card.`;
+  }
+  return `I agree the settlement figures for evidenced extras (${money(owed.extrasTotal)} total; ${holdBit}) on my saved card. Nothing further is charged beyond the deposit.`;
+}
+
+export function buildSettlementRecoveryConsent(
+  owed: SettlementStillOwed,
+  card?: { last4?: string; brand?: string } | null,
+  now: Date = new Date(),
+): SettlementRecoveryConsent {
+  return {
+    accepted: true,
+    extrasTotal: owed.extrasTotal,
+    fromDeposit: owed.fromDeposit,
+    depositReleased: owed.depositReleased,
+    beyondDeposit: owed.beyondDeposit,
+    ...(card?.last4 ? { cardLast4: String(card.last4).slice(-4) } : {}),
+    ...(card?.brand ? { cardBrand: String(card.brand) } : {}),
+    acceptedAt: now.toISOString(),
+  };
+}
+
+export function validateSettlementRecoveryConsent(
+  raw: unknown,
+  owed: SettlementStillOwed,
+): string | null {
+  if (!raw || typeof raw !== "object") {
+    return "Confirm the exact extras still owed on your saved card before continuing.";
+  }
+  const c = raw as Record<string, unknown>;
+  if (c.accepted !== true) {
+    return "Confirm the exact extras still owed on your saved card before continuing.";
+  }
+  if (!amountsMatch(c.extrasTotal, owed.extrasTotal)) {
+    return `Consent must name the extras total of ${money(owed.extrasTotal)} exactly.`;
+  }
+  if (!amountsMatch(c.fromDeposit, owed.fromDeposit)) {
+    return `Consent must name ${money(owed.fromDeposit)} captured from the deposit exactly.`;
+  }
+  if (!amountsMatch(c.depositReleased, owed.depositReleased)) {
+    return `Consent must name ${money(owed.depositReleased)} released from the deposit exactly.`;
+  }
+  if (!amountsMatch(c.beyondDeposit, owed.beyondDeposit)) {
+    return `Consent must name the remaining card charge of ${money(owed.beyondDeposit)} exactly.`;
+  }
+  return null;
+}
+
+export function storeSettlementRecoveryConsent(
+  consent: SettlementRecoveryConsent,
+  now: Date = new Date(),
+  serverCard?: { last4?: string; brand?: string; paymentMethodId?: string } | null,
+): StoredPaymentConsent {
+  return {
+    kind: "return_settlement",
+    extrasTotal: consent.extrasTotal,
+    fromDeposit: consent.fromDeposit,
+    depositReleased: consent.depositReleased,
+    beyondDeposit: consent.beyondDeposit,
+    ...(serverCard?.last4 ? { cardLast4: String(serverCard.last4).slice(-4) } : {}),
+    ...(serverCard?.brand ? { cardBrand: String(serverCard.brand) } : {}),
+    ...(serverCard?.paymentMethodId ? { paymentMethodId: String(serverCard.paymentMethodId) } : {}),
+    acceptedAt: now.toISOString(),
+  };
+}
+
+/** Driver return/damage figures still chargeable (cure 4). */
+export type DriverReturnStillOwed = {
+  damageAmount: number;
+  lateCharge: number;
+  owedTotal: number;
+  fromEarnings: number;
+  fromCard: number;
+};
+
+/**
+ * What is still chargeable on an ended assignment. Earnings already taken
+ * reduce the card remainder; when earnings covered everything and no card
+ * charge remains, fullySettled is true even without a damageIntentId.
+ */
+export function driverReturnStillOwed(
+  a: {
+    damageAmount?: unknown;
+    lateCharge?: unknown;
+    returnFromEarnings?: unknown;
+    damageIntentId?: unknown;
+  },
+  /** Planned earnings take when none has been taken yet (balance-aware). */
+  plannedFromEarnings: number = 0,
+): DriverReturnStillOwed & { fullySettled: boolean; cardRemainder: number } {
+  const damageAmount = round2(Number(a.damageAmount ?? 0) || 0);
+  const lateCharge = round2(Number(a.lateCharge ?? 0) || 0);
+  const owedTotal = round2(damageAmount + lateCharge);
+  const taken = a.returnFromEarnings == null || a.returnFromEarnings === ""
+    ? null
+    : round2(Number(a.returnFromEarnings) || 0);
+  const fromEarnings = taken !== null ? taken : round2(Math.min(owedTotal, Math.max(0, plannedFromEarnings)));
+  const fromCard = round2(Math.max(0, owedTotal - fromEarnings));
+  const fullySettled = owedTotal <= 0
+    || !!a.damageIntentId
+    || (taken !== null && fromCard <= 0);
+  return {
+    damageAmount,
+    lateCharge,
+    owedTotal,
+    fromEarnings,
+    fromCard,
+    fullySettled,
+    cardRemainder: fromCard,
+  };
+}
+
+export function driverReturnConsentText(owed: DriverReturnStillOwed): string {
+  const parts: string[] = [];
+  if (owed.damageAmount > 0) parts.push(`damage ${money(owed.damageAmount)}`);
+  if (owed.lateCharge > 0) parts.push(`late fee ${money(owed.lateCharge)}`);
+  const named = parts.length ? parts.join(" + ") : money(owed.owedTotal);
+  if (owed.fromEarnings > 0 && owed.fromCard > 0) {
+    return `I agree that PG Ride will take ${money(owed.fromEarnings)} from my earnings and charge ${money(owed.fromCard)} to my saved card for the return (${named}; total ${money(owed.owedTotal)}).`;
+  }
+  if (owed.fromEarnings > 0 && owed.fromCard <= 0) {
+    return `I agree that PG Ride will take ${money(owed.fromEarnings)} from my earnings for the return (${named}; total ${money(owed.owedTotal)}). Nothing further is charged to my card.`;
+  }
+  return `I agree that PG Ride will charge ${money(owed.fromCard)} to my saved card for the return (${named}; total ${money(owed.owedTotal)}).`;
+}
+
+export function buildDriverReturnConsent(
+  owed: DriverReturnStillOwed,
+  card?: { last4?: string; brand?: string } | null,
+  now: Date = new Date(),
+): DriverReturnConsent {
+  return {
+    accepted: true,
+    damageAmount: owed.damageAmount,
+    lateCharge: owed.lateCharge,
+    owedTotal: owed.owedTotal,
+    fromEarnings: owed.fromEarnings,
+    fromCard: owed.fromCard,
+    ...(card?.last4 ? { cardLast4: String(card.last4).slice(-4) } : {}),
+    ...(card?.brand ? { cardBrand: String(card.brand) } : {}),
+    acceptedAt: now.toISOString(),
+  };
+}
+
+export function validateDriverReturnConsent(
+  raw: unknown,
+  owed: DriverReturnStillOwed,
+): string | null {
+  if (!raw || typeof raw !== "object") {
+    return "Confirm the exact return charge still owed before continuing.";
+  }
+  const c = raw as Record<string, unknown>;
+  if (c.accepted !== true) {
+    return "Confirm the exact return charge still owed before continuing.";
+  }
+  if (!amountsMatch(c.damageAmount, owed.damageAmount)) {
+    return `Consent must name the damage of ${money(owed.damageAmount)} exactly.`;
+  }
+  if (!amountsMatch(c.lateCharge, owed.lateCharge)) {
+    return `Consent must name the late fee of ${money(owed.lateCharge)} exactly.`;
+  }
+  if (!amountsMatch(c.owedTotal, owed.owedTotal)) {
+    return `Consent must name the return total of ${money(owed.owedTotal)} exactly.`;
+  }
+  if (!amountsMatch(c.fromEarnings, owed.fromEarnings)) {
+    return `Consent must name ${money(owed.fromEarnings)} from earnings exactly.`;
+  }
+  if (!amountsMatch(c.fromCard, owed.fromCard)) {
+    return `Consent must name the card charge of ${money(owed.fromCard)} exactly.`;
+  }
+  return null;
+}
+
+export function storeDriverReturnConsent(
+  consent: DriverReturnConsent,
+  now: Date = new Date(),
+  serverCard?: { last4?: string; brand?: string; paymentMethodId?: string } | null,
+): StoredPaymentConsent {
+  return {
+    kind: "driver_return",
+    damageAmount: consent.damageAmount,
+    lateCharge: consent.lateCharge,
+    owedTotal: consent.owedTotal,
+    fromEarnings: consent.fromEarnings,
+    fromCard: consent.fromCard,
+    ...(serverCard?.last4 ? { cardLast4: String(serverCard.last4).slice(-4) } : {}),
+    ...(serverCard?.brand ? { cardBrand: String(serverCard.brand) } : {}),
+    ...(serverCard?.paymentMethodId ? { paymentMethodId: String(serverCard.paymentMethodId) } : {}),
+    acceptedAt: now.toISOString(),
+  };
+}
 
 /**
  * Desk collection record — amounts the desk charged/held. This is never
@@ -351,11 +607,32 @@ export function deskCollectionRecordCaption(consent: StoredPaymentConsent | null
 }
 
 export function renterConsentCaption(consent: StoredPaymentConsent | null | undefined): string | null {
-  if (!consent || (consent.kind !== "rental_request" && consent.kind !== "driver_rent_request")) return null;
+  if (!consent) return null;
   if (consent.kind === "driver_rent_request") {
     return `Driver payment consent: ${money(consent.weeklyRent)} × ${consent.weeks} week${consent.weeks === 1 ? "" : "s"} (up to ${money(consent.rentTotal)})${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
   }
-  return `Renter payment consent: rental ${money(consent.rentalTotal)}, deposit hold ${money(consent.deposit)}${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
+  if (consent.kind === "rental_request") {
+    return `Renter payment consent: rental ${money(consent.rentalTotal)}, deposit hold ${money(consent.deposit)}${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
+  }
+  if (consent.kind === "return_settlement") {
+    return `Settlement recovery consent: extras ${money(consent.extrasTotal)}, from deposit ${money(consent.fromDeposit)}, released ${money(consent.depositReleased)}, still owed on card ${money(consent.beyondDeposit)}${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
+  }
+  if (consent.kind === "driver_return") {
+    return `Driver return consent: total ${money(consent.owedTotal)} (${money(consent.fromEarnings)} earnings + ${money(consent.fromCard)} card)${consent.cardLast4 ? ` · •••• ${consent.cardLast4}` : ""}.`;
+  }
+  return null;
+}
+
+/** Confirm-card button label: masked card + exact still-owed amount (cure 4). */
+export function confirmCardButtonLabel(
+  card: { last4?: string; brand?: string } | null | undefined,
+  stillOwedOnCard: unknown,
+): string {
+  const amount = money(stillOwedOnCard);
+  const last4 = card?.last4 ? String(card.last4).slice(-4) : "";
+  const brand = card?.brand ? formatCardBrandLabel(card.brand) : "card";
+  if (last4) return `Confirm ${brand} •••• ${last4} for ${amount}`;
+  return `Confirm card for ${amount}`;
 }
 
 /**

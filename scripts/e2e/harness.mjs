@@ -480,6 +480,35 @@ export function driverRentPaymentConsent(weeklyRent, weeks, fromEarnings = false
   };
 }
 
+/** WO #11375 cure 4: settlement recovery consent for exact extras still owed. */
+export function settlementRecoveryPaymentConsent(owed, extras = {}) {
+  return {
+    accepted: true,
+    extrasTotal: Number(owed.extrasTotal),
+    fromDeposit: Number(owed.fromDeposit),
+    depositReleased: Number(owed.depositReleased),
+    beyondDeposit: Number(owed.beyondDeposit),
+    cardLast4: extras.cardLast4 ?? "4242",
+    cardBrand: extras.cardBrand ?? "visa",
+    acceptedAt: extras.acceptedAt ?? new Date().toISOString(),
+  };
+}
+
+/** WO #11375 cure 4: driver return/damage recovery consent for exact owed split. */
+export function driverReturnPaymentConsent(owed, extras = {}) {
+  return {
+    accepted: true,
+    damageAmount: Number(owed.damageAmount),
+    lateCharge: Number(owed.lateCharge ?? 0),
+    owedTotal: Number(owed.owedTotal),
+    fromEarnings: Number(owed.fromEarnings),
+    fromCard: Number(owed.fromCard),
+    cardLast4: extras.cardLast4 ?? "4242",
+    cardBrand: extras.cardBrand ?? "visa",
+    acceptedAt: extras.acceptedAt ?? new Date().toISOString(),
+  };
+}
+
 /**
  * Quote then book with recorded consent (WO #11375). Prefer this over a bare
  * POST /api/rent/bookings so the consent amounts always match the server quote.

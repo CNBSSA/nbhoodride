@@ -17,10 +17,14 @@ import { driverCarAssignments, rentalBookings, rentalCars, rentalRenters, type R
 import { HOLDS_THE_CAR, RENTER_MAY_CANCEL, ageOn, drivingRecordCurrent, money, qualificationProblems, quoteRental, rentalsOverlap, renterProblems, settleReturn } from "@shared/rental";
 import {
   isCardExpired,
+  settlementStillOwed,
   storeCollectionConsent,
   storeRequestConsent,
+  storeSettlementRecoveryConsent,
   validateRequestConsent,
+  validateSettlementRecoveryConsent,
   type RentalRequestConsent,
+  type SettlementRecoveryConsent,
 } from "@shared/rentalPaymentConsent";
 import { formatCardBrandLabel, formatCardExpiry } from "@shared/paymentMethodDisplay";
 import { saveRenterFacts } from "./renters";
@@ -634,15 +638,14 @@ export async function settleRental(bookingId: string): Promise<RentalBooking> {
 }
 
 /**
- * Fresh payment consent for a replacement card (WO #11375 cure 3).
- * After a decline or a card change, the renter confirms the same booking
- * amounts on the card that will now be charged. Amounts stay to the cent;
+ * Fresh payment consent for a replacement card (WO #11375 cure 3/4).
+ * After a decline or a card change, the renter confirms the amounts that will
+ * still be charged on the card that will now be used. Amounts stay to the cent;
  * nothing is charged here.
  *
  * Allowed while money can still move on this booking:
- *   - requested / confirmed (collection not yet done)
- *   - returned with settlement still open (paymentStatus failed, or beyond
- *     deposit still uncharged) so recovery can complete after a failed settle
+ *   - requested / confirmed (collection not yet done) → original rental/deposit
+ *   - returned with settlement still open → exact extras still owed (cure 4)
  */
 const RENTER_CONSENT_REFRESH_STATUSES = ["requested", "confirmed", "returned"] as const;
 
@@ -664,15 +667,24 @@ export async function refreshRentalPaymentConsent(
       throw new RentalError("This returned rental has nothing left to charge; payment consent cannot be updated.", 409);
     }
   }
-  const quote = {
-    rentalTotal: b.rentalTotal,
-    deposit: b.deposit,
-    youngRenterFee: b.youngRenterFee,
-  };
-  const consentErr = validateRequestConsent(body?.paymentConsent, quote);
-  if (consentErr) throw new RentalError(consentErr, 400);
   const charged = await chargedCardIdentity(renterId, now);
-  const paymentConsent = storeRequestConsent(body.paymentConsent as RentalRequestConsent, now, charged);
+  let paymentConsent;
+  if (b.status === "returned") {
+    // Cure 4: consent names the exact settlement still owed, not the rental quote.
+    const owed = settlementStillOwed(b.settlement as Record<string, unknown> | null, b.deposit);
+    const consentErr = validateSettlementRecoveryConsent(body?.paymentConsent, owed);
+    if (consentErr) throw new RentalError(consentErr, 400);
+    paymentConsent = storeSettlementRecoveryConsent(body.paymentConsent as SettlementRecoveryConsent, now, charged);
+  } else {
+    const quote = {
+      rentalTotal: b.rentalTotal,
+      deposit: b.deposit,
+      youngRenterFee: b.youngRenterFee,
+    };
+    const consentErr = validateRequestConsent(body?.paymentConsent, quote);
+    if (consentErr) throw new RentalError(consentErr, 400);
+    paymentConsent = storeRequestConsent(body.paymentConsent as RentalRequestConsent, now, charged);
+  }
   const [updated] = await db.update(rentalBookings).set({
     paymentConsent,
     paymentError: null,

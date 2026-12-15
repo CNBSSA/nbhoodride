@@ -28,10 +28,14 @@ import { BRAND } from "@shared/branding";
 import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, money, type RentalBookingStatus } from "@shared/rental";
 import {
   buildRequestConsent,
+  buildSettlementRecoveryConsent,
+  confirmCardButtonLabel,
   needsFreshPaymentConsent,
   paymentRecoveryMessage,
   requestConsentText,
   renterSettlementLine,
+  settlementRecoveryConsentText,
+  settlementStillOwed,
 } from "@shared/rentalPaymentConsent";
 
 interface PublicCar {
@@ -312,14 +316,17 @@ function MyRentals() {
   });
   const confirmCard = useMutation({
     mutationFn: async (r: MyRental) => {
-      const paymentConsent = buildRequestConsent(
-        { rentalTotal: r.rentalTotal, deposit: r.deposit, youngRenterFee: r.youngRenterFee ?? 0 },
-        card,
-      );
+      // Cure 4: returned settlement consents to exact extras still owed; otherwise rental/deposit.
+      const paymentConsent = r.status === "returned" && r.settlement
+        ? buildSettlementRecoveryConsent(settlementStillOwed(r.settlement, r.deposit), card)
+        : buildRequestConsent(
+          { rentalTotal: r.rentalTotal, deposit: r.deposit, youngRenterFee: r.youngRenterFee ?? 0 },
+          card,
+        );
       return (await apiRequest("POST", `/api/rent/bookings/${r.id}/payment-consent`, { paymentConsent })).json();
     },
     onSuccess: () => {
-      toast({ title: "Card confirmed", description: "PG Ride can collect using the card you just confirmed." });
+      toast({ title: "Card confirmed", description: "PG Ride can collect or settle using the card you just confirmed." });
       queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] });
     },
     onError: (e: Error) => toast({ title: "Could not confirm card", description: e.message, variant: "destructive" }),
@@ -334,10 +341,17 @@ function MyRentals() {
         const settleLine = (r.status === "closed" || r.status === "returned")
           ? renterSettlementLine(r.settlement, r.deposit)
           : "";
-        // WO #11375 cure 3: Confirm card also on returned rentals still settling
+        // WO #11375 cure 3/4: Confirm card also on returned rentals still settling
         // (beyond-deposit / failed settlement) — not only before collection.
         const canConfirmCard = (r.status === "requested" || r.status === "confirmed" || r.status === "returned")
           && needsFreshPaymentConsent(r.paymentError);
+        const settleOwed = r.status === "returned" && r.settlement
+          ? settlementStillOwed(r.settlement, r.deposit)
+          : null;
+        const confirmAmount = settleOwed
+          ? settleOwed.beyondDeposit
+          : Number(r.rentalTotal) || 0;
+        const confirmLabel = confirmCardButtonLabel(card, confirmAmount);
         return (
           <Card key={r.id} data-testid={`card-my-rental-${r.id}`}>
             <CardContent className="p-4 space-y-1">
@@ -355,9 +369,14 @@ function MyRentals() {
               {recovery && (
                 <div className="space-y-1 pt-1" data-testid={`rental-payment-recovery-${r.id}`}>
                   <p className="text-xs text-destructive" data-testid={`text-rental-payment-error-${r.id}`}>{recovery}</p>
+                  {settleOwed && (
+                    <p className="text-xs text-muted-foreground" data-testid={`text-rental-confirm-owed-${r.id}`}>
+                      {settlementRecoveryConsentText(settleOwed)}
+                    </p>
+                  )}
                   <div className="flex flex-wrap gap-2">
                     <Link href={recoveryHref}>
-                      <Button variant="outline" size="sm" data-testid={`button-rental-fix-card-${r.id}`}>Update card</Button>
+                      <Button variant="outline" size="sm" data-testid={`button-rental-update-card-${r.id}`}>Update card</Button>
                     </Link>
                     {canConfirmCard && (
                       <Button
@@ -367,7 +386,7 @@ function MyRentals() {
                         onClick={() => confirmCard.mutate(r)}
                         data-testid={`button-rental-confirm-card-${r.id}`}
                       >
-                        Confirm card
+                        {confirmLabel}
                       </Button>
                     )}
                   </div>

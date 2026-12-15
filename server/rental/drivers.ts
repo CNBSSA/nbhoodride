@@ -21,10 +21,14 @@ import {
   splitFromEarnings,
 } from "@shared/rental";
 import {
+  driverReturnStillOwed,
   isCardExpired,
   storeDriverRentConsent,
+  storeDriverReturnConsent,
   validateDriverRentConsent,
+  validateDriverReturnConsent,
   type DriverRentConsent,
+  type DriverReturnConsent,
 } from "@shared/rentalPaymentConsent";
 import { formatCardBrandLabel, formatCardExpiry } from "@shared/paymentMethodDisplay";
 import { intentDeclined, stripeDeclined, stripeSaidNo, stripeService } from "../stripeService";
@@ -165,9 +169,26 @@ function driverAssignmentView(a: DriverCarAssignment) {
   return { ...rest, paymentConsent: consentWithoutPaymentMethodId(rest.paymentConsent) };
 }
 
+/**
+ * Planned earnings take for a return charge (balance-aware). Used when
+ * returnFromEarnings has not been written yet so Confirm card can name the
+ * exact split (WO #11375 cure 4).
+ */
+async function plannedReturnFromEarnings(a: DriverCarAssignment): Promise<number> {
+  if (!a.rentFromEarningsAgreedAt) return 0;
+  if (a.returnFromEarnings != null && a.returnFromEarnings !== "") {
+    return Number(a.returnFromEarnings) || 0;
+  }
+  const owed = returnOwed(a);
+  const [bal] = await db.select({ balance: users.virtualCardBalance }).from(users).where(eq(users.id, a.driverUserId));
+  return splitFromEarnings(owed, bal?.balance).fromEarnings;
+}
+
 /** The driver's current (open) assignment with its car, or null.
- *  WO #11375 cure 3: also surface a just-ended assignment that still owes a
- *  return/damage charge so Confirm card recovery remains reachable.
+ *  WO #11375 cure 3/4: also surface a just-ended assignment that still owes a
+ *  card remainder (or unpaid return) so Confirm card recovery remains reachable.
+ *  An ended assignment whose earnings already covered the full owed amount is
+ *  not surfaced — that blocked asking for a new car (cure 4 neighbour).
  */
 export async function myFleetCar(driverUserId: string) {
   const [row] = await db.select({ a: driverCarAssignments, c: rentalCars }).from(driverCarAssignments)
@@ -185,12 +206,22 @@ export async function myFleetCar(driverUserId: string) {
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), eq(driverCarAssignments.status, "ended")))
     .orderBy(desc(driverCarAssignments.createdAt)).limit(1);
   if (!ended) return null;
-  const owed = returnOwed(ended.a);
-  const stillOwes = owed > 0 && !ended.a.damageIntentId;
-  if (!stillOwes) return null;
+  const planned = await plannedReturnFromEarnings(ended.a);
+  const still = driverReturnStillOwed(ended.a, planned);
+  // Surface only when a card remainder (or unpaid take) remains — not when
+  // earnings already settled the full owed amount with no damageIntentId.
+  if (still.fullySettled) return null;
+  if (!(still.owedTotal > 0) || !!ended.a.damageIntentId) return null;
   return {
     ...driverAssignmentView(ended.a),
     car: { ...driverCarView(ended.c) },
+    returnCharge: {
+      damageAmount: still.damageAmount,
+      lateCharge: still.lateCharge,
+      owedTotal: still.owedTotal,
+      fromEarnings: still.fromEarnings,
+      fromCard: still.fromCard,
+    },
   };
 }
 
@@ -241,7 +272,9 @@ export async function cancelFleetRequest(driverUserId: string): Promise<DriverCa
   // (code review 2026-10-06). A charge still in flight is left to the
   // hand-over, which gives it back itself when it finds the request cancelled.
   await giveBackUnusedRent(a, "driver cancelled before collection", { skipInFlight: true });
-  return a;
+  // WO #11375 cure 4 blocker 6: never return raw paymentConsent.paymentMethodId
+  // or damageIntentId on a driver-facing doorway.
+  return driverAssignmentView(a) as DriverCarAssignment;
 }
 
 /**
@@ -349,7 +382,8 @@ export async function setRentFromEarnings(driverUserId: string, agree: unknown):
   const [a] = await db.update(driverCarAssignments).set({ rentFromEarningsAgreedAt: agree === true ? new Date() : null, updatedAt: new Date() })
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), inArray(driverCarAssignments.status, [...ASSIGNMENT_OPEN]))).returning();
   if (!a) throw new RentalError("You have no PG Ride car or request for one.", 404);
-  return a;
+  // WO #11375 cure 4 blocker 6: strip consented PM id / damage intent for driver.
+  return driverAssignmentView(a) as DriverCarAssignment;
 }
 
 /** Ledger reasons for money a driver pays from earnings for a PG Ride car. */
@@ -807,10 +841,11 @@ export async function hasFleetCar(driverUserId: string): Promise<boolean> {
 }
 
 /**
- * Fresh driver rent consent for a replacement card (WO #11375 cure 3).
+ * Fresh driver rent / return consent for a replacement card (WO #11375 cure 3/4).
  * Allowed while money can still move: requested/assigned (hand-over), active
- * (later weekly rent), or ended with an unpaid return/damage charge.
+ * (later weekly rent), or ended with an unpaid return/damage card remainder.
  * Amounts to the cent; nothing is charged here.
+ * Ended recovery consents to the exact return/damage split — not weekly rent.
  */
 const DRIVER_CONSENT_REFRESH_STATUSES = ["requested", "assigned", "active", "ended"] as const;
 
@@ -826,20 +861,24 @@ export async function refreshDriverRentConsent(
     ))
     .orderBy(desc(driverCarAssignments.createdAt)).limit(1);
   if (!a) throw new RentalError("There is no PG Ride car assignment to update consent for.", 409);
+  const charged = await chargedDriverCardIdentity(driverUserId, now);
+  let paymentConsent;
   if (a.status === "ended") {
-    const owed = returnOwed(a);
-    const stillOwes = owed > 0 && !a.damageIntentId
-      && (Number(a.returnFromEarnings ?? 0) < owed || a.paymentError);
-    if (!stillOwes) {
+    const planned = await plannedReturnFromEarnings(a);
+    const still = driverReturnStillOwed(a, planned);
+    if (still.fullySettled || !(still.owedTotal > 0) || !!a.damageIntentId) {
       throw new RentalError("This ended assignment has nothing left to charge; payment consent cannot be updated.", 409);
     }
+    const consentErr = validateDriverReturnConsent(body?.paymentConsent, still);
+    if (consentErr) throw new RentalError(consentErr, 400);
+    paymentConsent = storeDriverReturnConsent(body.paymentConsent as DriverReturnConsent, now, charged);
+  } else {
+    const fromEarnings = !!a.rentFromEarningsAgreedAt;
+    const quote = { weeklyRent: a.weeklyRent, weeks: a.weeks };
+    const consentErr = validateDriverRentConsent(body?.paymentConsent, quote, fromEarnings);
+    if (consentErr) throw new RentalError(consentErr, 400);
+    paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now, charged);
   }
-  const fromEarnings = !!a.rentFromEarningsAgreedAt;
-  const quote = { weeklyRent: a.weeklyRent, weeks: a.weeks };
-  const consentErr = validateDriverRentConsent(body?.paymentConsent, quote, fromEarnings);
-  if (consentErr) throw new RentalError(consentErr, 400);
-  const charged = await chargedDriverCardIdentity(driverUserId, now);
-  const paymentConsent = storeDriverRentConsent(body.paymentConsent as DriverRentConsent, now, charged);
   const [updated] = await db.update(driverCarAssignments).set({
     paymentConsent,
     paymentError: null,

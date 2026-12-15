@@ -23,16 +23,24 @@ import { useToast } from "@/hooks/use-toast";
 import { DRIVER_ASSIGNMENT_WORDS, money, type DriverAssignmentStatus } from "@shared/rental";
 import {
   buildDriverRentConsent,
+  buildDriverReturnConsent,
+  confirmCardButtonLabel,
   driverRentConsentText,
+  driverReturnConsentText,
   needsFreshPaymentConsent,
   paymentRecoveryMessage,
 } from "@shared/rentalPaymentConsent";
 
 interface FleetCar { id: string; make: string; model: string; year: number; color: string; seats: number; photos: string[]; weeklyRent: string; pickupAddress: string | null }
+interface ReturnCharge {
+  damageAmount: number; lateCharge: number; owedTotal: number; fromEarnings: number; fromCard: number;
+}
 interface MyCar {
   id: string; status: DriverAssignmentStatus; startsAt: string; endsAt: string; weeks: number; weeklyRent: string;
   paidThrough: string | null; paymentStatus: string; paymentError: string | null; car: FleetCar & { licensePlate?: string };
   rentFromEarningsAgreedAt: string | null; lateHours: number | null; lateCharge: string | null; damageAmount: string | null; damageNote: string | null;
+  /** Cure 4: exact return/damage still owed when ended and Confirm card is offered. */
+  returnCharge?: ReturnCharge | null;
 }
 
 const day = (s: string | null) => (s ? new Date(s).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }) : "—");
@@ -112,11 +120,14 @@ export function DriverFleetCarCard() {
   const confirmFleetCard = useMutation({
     mutationFn: async () => {
       if (!mine) throw new Error("No PG Ride car to confirm a card for.");
-      const paymentConsent = buildDriverRentConsent(
-        { weeklyRent: mine.weeklyRent, weeks: mine.weeks },
-        !!mine.rentFromEarningsAgreedAt,
-        card,
-      );
+      // Cure 4: ended damage/return consents to exact owed split; otherwise weekly rent.
+      const paymentConsent = mine.status === "ended" && mine.returnCharge
+        ? buildDriverReturnConsent(mine.returnCharge, card)
+        : buildDriverRentConsent(
+          { weeklyRent: mine.weeklyRent, weeks: mine.weeks },
+          !!mine.rentFromEarningsAgreedAt,
+          card,
+        );
       return (await apiRequest("POST", "/api/driver/fleet-car/payment-consent", { paymentConsent })).json();
     },
     onSuccess: () => {
@@ -140,12 +151,21 @@ export function DriverFleetCarCard() {
             const recovery = paymentRecoveryMessage(mine.paymentStatus, mine.paymentError);
             if (!recovery) return null;
             const canConfirm = needsFreshPaymentConsent(mine.paymentError);
+            const confirmAmount = mine.status === "ended" && mine.returnCharge
+              ? mine.returnCharge.fromCard
+              : Number(mine.weeklyRent) || 0;
+            const confirmLabel = confirmCardButtonLabel(card, confirmAmount);
             return (
               <div className="space-y-1" data-testid="fleet-payment-recovery">
                 <p className="text-xs text-destructive" data-testid="text-fleet-payment-error">{recovery}</p>
+                {mine.status === "ended" && mine.returnCharge && (
+                  <p className="text-xs text-muted-foreground" data-testid="text-fleet-confirm-owed">
+                    {driverReturnConsentText(mine.returnCharge)}
+                  </p>
+                )}
                 <div className="flex flex-wrap gap-2">
                   <Link href={cardSetupReturnHref(fleetReturnPath())}>
-                    <Button variant="outline" size="sm" data-testid="button-fleet-fix-card">Update card</Button>
+                    <Button variant="outline" size="sm" data-testid="button-fleet-update-card">Update card</Button>
                   </Link>
                   {canConfirm && (
                     <Button
@@ -155,7 +175,7 @@ export function DriverFleetCarCard() {
                       onClick={() => confirmFleetCard.mutate()}
                       data-testid="button-fleet-confirm-card"
                     >
-                      Confirm card
+                      {confirmLabel}
                     </Button>
                   )}
                 </div>

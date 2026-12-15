@@ -2,18 +2,30 @@ import { describe, it, expect } from "vitest";
 import {
   amountsMatch,
   buildDriverRentConsent,
+  buildDriverReturnConsent,
   buildRequestConsent,
+  buildSettlementRecoveryConsent,
   collectionConfirmText,
+  confirmCardButtonLabel,
   describeDepositSettlement,
   driverRentConsentText,
+  driverReturnConsentText,
+  driverReturnStillOwed,
   isCardExpired,
   paymentRecoveryMessage,
   rentalPaymentGate,
   requestConsentText,
+  renterConsentCaption,
   renterSettlementLine,
   savedCardCaption,
+  settlementRecoveryConsentText,
+  settlementStillOwed,
+  storeDriverReturnConsent,
+  storeSettlementRecoveryConsent,
   validateDriverRentConsent,
+  validateDriverReturnConsent,
   validateRequestConsent,
+  validateSettlementRecoveryConsent,
 } from "./rentalPaymentConsent";
 
 describe("amountsMatch", () => {
@@ -227,5 +239,65 @@ describe("server-stamped consent never trusts client card/time", () => {
     expect(desk.kind).toBe("collection");
     expect(deskCollectionRecordCaption(desk)).toMatch(/Desk collection record \(not renter consent\)/);
     expect(deskCollectionRecordCaption(desk)).not.toMatch(/Renter payment consent/);
+  });
+});
+
+describe("settlement recovery consent (cure 4)", () => {
+  const owed = { extrasTotal: 200, fromDeposit: 150, depositReleased: 0, beyondDeposit: 50 };
+  it("names $200.00 extras / $150.00 from deposit / $50.00 still owed", () => {
+    expect(settlementStillOwed({ extrasTotal: 200, fromDeposit: 150, depositReleased: 0, beyondDeposit: 50 }, 150))
+      .toEqual(owed);
+    const text = settlementRecoveryConsentText(owed);
+    expect(text).toMatch(/\$50\.00/);
+    expect(text).toMatch(/\$200\.00/);
+    expect(text).toMatch(/not a refund/);
+    expect(confirmCardButtonLabel({ last4: "4242", brand: "visa" }, 50))
+      .toBe("Confirm Visa •••• 4242 for $50.00");
+  });
+  it("validates and stores exact settlement figures", () => {
+    const built = buildSettlementRecoveryConsent(owed, { last4: "4242", brand: "visa" });
+    expect(validateSettlementRecoveryConsent(built, owed)).toBeNull();
+    expect(validateSettlementRecoveryConsent({ ...built, beyondDeposit: 49 }, owed))
+      .toMatch(/\$50\.00/);
+    const stored = storeSettlementRecoveryConsent(built, new Date("2026-12-15T07:00:00Z"), {
+      last4: "4242", brand: "visa", paymentMethodId: "pm_e2e_rent75",
+    });
+    expect(stored.kind).toBe("return_settlement");
+    expect(stored.beyondDeposit).toBe(50);
+    expect(stored.paymentMethodId).toBe("pm_e2e_rent75");
+    expect(renterConsentCaption(stored)).toMatch(/still owed on card \$50\.00/);
+  });
+});
+
+describe("driver return consent (cure 4)", () => {
+  it("names $75.00 owed as $50.00 earnings + $25.00 card", () => {
+    const still = driverReturnStillOwed(
+      { damageAmount: 75, lateCharge: 0, returnFromEarnings: null },
+      50,
+    );
+    expect(still).toMatchObject({ owedTotal: 75, fromEarnings: 50, fromCard: 25, fullySettled: false });
+    const text = driverReturnConsentText(still);
+    expect(text).toMatch(/\$50\.00/);
+    expect(text).toMatch(/\$25\.00/);
+    expect(text).toMatch(/\$75\.00/);
+  });
+  it("marks fullySettled when earnings already covered the owed amount (myFleetCar neighbour)", () => {
+    const still = driverReturnStillOwed(
+      { damageAmount: 75, lateCharge: 0, returnFromEarnings: 75, damageIntentId: null },
+      0,
+    );
+    expect(still.fullySettled).toBe(true);
+    expect(still.fromCard).toBe(0);
+  });
+  it("validates and stores exact return split", () => {
+    const owed = { damageAmount: 75, lateCharge: 0, owedTotal: 75, fromEarnings: 50, fromCard: 25 };
+    const built = buildDriverReturnConsent(owed, { last4: "5555", brand: "mastercard" });
+    expect(validateDriverReturnConsent(built, owed)).toBeNull();
+    expect(validateDriverReturnConsent({ ...built, fromCard: 30 }, owed)).toMatch(/\$25\.00/);
+    const stored = storeDriverReturnConsent(built, new Date("2026-12-15T08:00:00Z"), {
+      last4: "5555", brand: "mastercard", paymentMethodId: "pm_e2e_rent75_b",
+    });
+    expect(stored.kind).toBe("driver_return");
+    expect(renterConsentCaption(stored)).toMatch(/\$50\.00 earnings \+ \$25\.00 card/);
   });
 });

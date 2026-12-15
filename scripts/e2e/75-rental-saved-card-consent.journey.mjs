@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
-import { chromium } from "playwright";
-import { Session, check, section, startServer, stopServer, FIXTURES, PASSWORD, tinyPng, rentBookWithConsent, rentalPaymentConsent, driverRentPaymentConsent } from "./harness.mjs";
+import { Session, check, section, startServer, stopServer, FIXTURES, PASSWORD, tinyPng, rentBookWithConsent, rentalPaymentConsent, driverRentPaymentConsent, settlementRecoveryPaymentConsent, driverReturnPaymentConsent } from "./harness.mjs";
+import { getChromium } from "./chromeCdp.mjs";
 
 /**
  * WO #11375 — rental saved Stripe card (Keith Gate 1 cure 2):
@@ -691,15 +691,42 @@ export async function run({ base, db }) {
     check("returned settlement still owes beyond-deposit $50.00",
       backCc.json?.settlement?.beyondDeposit === 50,
       JSON.stringify(backCc.json?.settlement));
-    // Cure 3: fresh consent on RETURNED booking (not DB-close), then settle once.
-    const refreshedSettle = await r.req("POST", `/api/rent/bookings/${idCc}/payment-consent`, {
+    // Cure 4: fresh consent on RETURNED booking names exact extras still owed
+    // ($200.00 extras / $150.00 from deposit / $50.00 beyond) — not the rental quote.
+    const settleOwed = {
+      extrasTotal: Number(backCc.json?.settlement?.extrasTotal ?? 200),
+      fromDeposit: Number(backCc.json?.settlement?.fromDeposit ?? 150),
+      depositReleased: Number(backCc.json?.settlement?.depositReleased ?? 0),
+      beyondDeposit: Number(backCc.json?.settlement?.beyondDeposit ?? 50),
+    };
+    check("returned settlement still-owed figures are $200/$150/$50",
+      settleOwed.extrasTotal === 200 && settleOwed.fromDeposit === 150 && settleOwed.beyondDeposit === 50,
+      JSON.stringify(settleOwed));
+    const wrongSettleConsent = await r.req("POST", `/api/rent/bookings/${idCc}/payment-consent`, {
       paymentConsent: rentalPaymentConsent({ rentalTotal: Number(bCc.json.rentalTotal), deposit: Number(bCc.json.deposit), youngRenterFee: Number(bCc.json.youngRenterFee ?? 0) }),
     });
-    check("returned booking accepts fresh consent for settlement recovery",
+    check("returned booking refuses rental-quote consent (must name settlement still owed)",
+      wrongSettleConsent.status === 400
+      && /extras|remaining|deposit|exactly/i.test(wrongSettleConsent.json?.message ?? ""),
+      JSON.stringify(wrongSettleConsent.json));
+    const refreshedSettle = await r.req("POST", `/api/rent/bookings/${idCc}/payment-consent`, {
+      paymentConsent: settlementRecoveryPaymentConsent(settleOwed),
+    });
+    check("returned booking accepts fresh consent for settlement recovery with exact still-owed",
       refreshedSettle.status === 200
       && refreshedSettle.json?.status === "returned"
-      && refreshedSettle.json?.paymentConsent?.cardLast4 === "4242",
+      && refreshedSettle.json?.paymentConsent?.kind === "return_settlement"
+      && refreshedSettle.json?.paymentConsent?.extrasTotal === 200
+      && refreshedSettle.json?.paymentConsent?.fromDeposit === 150
+      && refreshedSettle.json?.paymentConsent?.beyondDeposit === 50
+      && refreshedSettle.json?.paymentConsent?.cardLast4 === "4242"
+      && refreshedSettle.json?.paymentConsent?.paymentMethodId === undefined,
       JSON.stringify(refreshedSettle.json?.paymentConsent ?? refreshedSettle.json));
+    const adminSettleConsent = ((await a.req("GET", "/api/admin/rental/bookings")).json ?? []).find((b) => b.id === idCc);
+    check("admin retains settlement recovery paymentMethodId",
+      adminSettleConsent?.paymentConsent?.paymentMethodId === "pm_e2e_rent75"
+      && adminSettleConsent?.paymentConsent?.beyondDeposit === 50,
+      JSON.stringify(adminSettleConsent?.paymentConsent));
     const extrasBeforeSettleCc = stub.charged(idCc, "rental_extras").length;
     const settleCc = await a.req("POST", `/api/admin/rental/bookings/${idCc}/settle`);
     const extrasSettleCc = stub.charged(idCc, "rental_extras");
@@ -833,12 +860,43 @@ export async function run({ base, db }) {
       check("damage take-back does not take earnings before card check — balance stays $50.00",
         balBeforeTake === "50.00" && balAfterTake === "50.00",
         JSON.stringify({ balBeforeTake, balAfterTake, err: takeDmg.json?.paymentError, returnFromEarnings: takeDmg.json?.returnFromEarnings }));
-      const refreshedDmg = await d.req("POST", "/api/driver/fleet-car/payment-consent", {
+      // Cure 4: ended Confirm card must name $75.00 damage ($50 earnings + $25 card), not weekly $260.
+      const mineEnded = await d.req("GET", "/api/driver/fleet-car");
+      check("myFleetCar surfaces ended assignment with returnCharge $75/$50/$25",
+        mineEnded.status === 200
+        && mineEnded.json?.status === "ended"
+        && mineEnded.json?.returnCharge?.owedTotal === 75
+        && mineEnded.json?.returnCharge?.fromEarnings === 50
+        && mineEnded.json?.returnCharge?.fromCard === 25
+        && mineEnded.json?.paymentConsent?.paymentMethodId === undefined
+        && mineEnded.json?.damageIntentId === undefined,
+        JSON.stringify({ status: mineEnded.json?.status, rc: mineEnded.json?.returnCharge, pc: mineEnded.json?.paymentConsent, dmg: mineEnded.json?.damageIntentId }));
+      const wrongDmgConsent = await d.req("POST", "/api/driver/fleet-car/payment-consent", {
         paymentConsent: driverRentPaymentConsent(260, 1, true),
       });
-      check("ended assignment accepts fresh consent for damage recovery",
-        refreshedDmg.status === 200 && refreshedDmg.json?.status === "ended",
-        JSON.stringify(refreshedDmg.json?.status ?? refreshedDmg.json));
+      check("ended assignment refuses weekly-rent consent (must name return still owed)",
+        wrongDmgConsent.status === 400
+        && /damage|return|exactly|card charge/i.test(wrongDmgConsent.json?.message ?? ""),
+        JSON.stringify(wrongDmgConsent.json));
+      const refreshedDmg = await d.req("POST", "/api/driver/fleet-car/payment-consent", {
+        paymentConsent: driverReturnPaymentConsent({
+          damageAmount: 75, lateCharge: 0, owedTotal: 75, fromEarnings: 50, fromCard: 25,
+        }),
+      });
+      check("ended assignment accepts fresh consent for damage recovery with exact split",
+        refreshedDmg.status === 200 && refreshedDmg.json?.status === "ended"
+        && refreshedDmg.json?.paymentConsent?.kind === "driver_return"
+        && refreshedDmg.json?.paymentConsent?.owedTotal === 75
+        && refreshedDmg.json?.paymentConsent?.fromEarnings === 50
+        && refreshedDmg.json?.paymentConsent?.fromCard === 25
+        && refreshedDmg.json?.paymentConsent?.paymentMethodId === undefined
+        && refreshedDmg.json?.damageIntentId === undefined,
+        JSON.stringify(refreshedDmg.json?.paymentConsent ?? refreshedDmg.json));
+      const adminDmgConsent = ((await a.req("GET", "/api/admin/rental/assignments")).json ?? []).find((x) => x.id === aIdCc);
+      check("admin retains driver_return paymentMethodId",
+        adminDmgConsent?.paymentConsent?.paymentMethodId === "pm_e2e_rent75_b"
+        && adminDmgConsent?.paymentConsent?.fromCard === 25,
+        JSON.stringify(adminDmgConsent?.paymentConsent));
       const beforeDmg = stub.state.creates.filter((c) => (c.pi.metadata?.type === "rental_driver_return" || c.pi.metadata?.type === "rental_driver_damage") && c.outcome !== "declined").length;
       const dmgOk = await a.req("POST", `/api/admin/rental/assignments/${aIdCc}/charge-damage`);
       const dmgPi = stub.state.creates.filter((c) => (c.pi.metadata?.type === "rental_driver_return" || c.pi.metadata?.type === "rental_driver_damage") && c.outcome !== "declined").slice(-1)[0]?.pi;
@@ -850,7 +908,61 @@ export async function run({ base, db }) {
         && dmgPi?.amount === 2500
         && dmgPi?.payment_method === "pm_e2e_rent75_b",
         JSON.stringify({ intent: dmgOk.json?.damageIntentId, err: dmgOk.json?.paymentError, dmgPi, returnFromEarnings: dmgOk.json?.returnFromEarnings }));
+      // Cure 4 neighbour: earnings-fully-paid ended assignment must not block a new car.
+      await db.query(
+        "UPDATE driver_car_assignments SET status='ended', damage_amount='40.00', late_charge=NULL, return_from_earnings='40.00', damage_intent_id=NULL, payment_error=NULL WHERE id=$1",
+        [aIdCc],
+      );
+      const minePaid = await d.req("GET", "/api/driver/fleet-car");
+      check("myFleetCar hides ended assignment when earnings already paid owed in full",
+        minePaid.status === 200 && minePaid.json == null,
+        JSON.stringify(minePaid.json));
     }
+
+    section("Driver doorways strip paymentMethodId and damageIntentId (cure 4 blocker 6)");
+    await d.req("POST", "/api/driver/fleet-car/cancel").catch(() => {});
+    await db.query("UPDATE driver_car_assignments SET status='cancelled', cancel_reason='TEST cleanup strip' WHERE driver_user_id=$1 AND status IN ('requested','assigned','active','ended')", [FIXTURES.driver.id]).catch(() => {});
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
+    stub.state.onlyPmId = "pm_e2e_rent75";
+    const askedStrip = await d.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(90), weeks: 1,
+      paymentConsent: driverRentPaymentConsent(260, 1, false),
+    });
+    const stripId = askedStrip.json?.id;
+    if (stripId) assignmentIds.push(stripId);
+    check("request doorway hides paymentMethodId",
+      askedStrip.status === 200 && askedStrip.json?.paymentConsent?.paymentMethodId === undefined
+      && askedStrip.json?.damageIntentId === undefined,
+      JSON.stringify(askedStrip.json?.paymentConsent));
+    const mineStrip = await d.req("GET", "/api/driver/fleet-car");
+    check("my car doorway hides paymentMethodId",
+      mineStrip.json?.paymentConsent?.paymentMethodId === undefined
+      && mineStrip.json?.damageIntentId === undefined,
+      JSON.stringify(mineStrip.json?.paymentConsent));
+    const earnStrip = await d.req("POST", "/api/driver/fleet-car/rent-from-earnings", { agree: true });
+    check("rent-from-earnings doorway hides paymentMethodId",
+      earnStrip.status === 200 && earnStrip.json?.paymentConsent?.paymentMethodId === undefined
+      && earnStrip.json?.damageIntentId === undefined
+      && !!earnStrip.json?.rentFromEarningsAgreedAt,
+      JSON.stringify(earnStrip.json?.paymentConsent ?? earnStrip.json));
+    const refreshStrip = await d.req("POST", "/api/driver/fleet-car/payment-consent", {
+      paymentConsent: driverRentPaymentConsent(260, 1, true),
+    });
+    check("refresh doorway hides paymentMethodId",
+      refreshStrip.status === 200 && refreshStrip.json?.paymentConsent?.paymentMethodId === undefined
+      && refreshStrip.json?.damageIntentId === undefined,
+      JSON.stringify(refreshStrip.json?.paymentConsent ?? refreshStrip.json));
+    const cancelStrip = await d.req("POST", "/api/driver/fleet-car/cancel", {});
+    check("cancel doorway hides paymentMethodId",
+      cancelStrip.status === 200 && cancelStrip.json?.paymentConsent?.paymentMethodId === undefined
+      && cancelStrip.json?.damageIntentId === undefined
+      && cancelStrip.json?.status === "cancelled",
+      JSON.stringify(cancelStrip.json?.paymentConsent ?? cancelStrip.json));
+    const adminStrip = ((await a.req("GET", "/api/admin/rental/assignments")).json ?? []).find((x) => x.id === stripId);
+    check("admin retains paymentMethodId after driver doorways stripped",
+      adminStrip?.paymentConsent?.paymentMethodId === "pm_e2e_rent75",
+      JSON.stringify(adminStrip?.paymentConsent));
+    stub.state.onlyPmId = null;
     stub.state.onlyPmId = null;
     await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
 
@@ -864,7 +976,7 @@ export async function run({ base, db }) {
     stub.state.onlyPmId = null;
     stub.state.dualCards = false;
     stub.state.outageList = false;
-    const executablePath = process.env.PW_CHROMIUM_PATH || undefined;
+    const executablePath = process.env.PW_CHROMIUM_PATH || process.env.CHROME_PATH || "/opt/google/chrome/chrome";
     let browser;
     const openRentForm = async (page, fromLocal, toLocal) => {
       await page.goto(`${srv.base}/rent?from=${encodeURIComponent(fromLocal)}&to=${encodeURIComponent(toLocal)}&car=${encodeURIComponent(carId)}`, { waitUntil: "domcontentloaded" });
@@ -874,6 +986,8 @@ export async function run({ base, db }) {
       await page.waitForSelector('[data-testid="rental-saved-card-panel"]', { timeout: 20000 });
     };
     try {
+      const chromium = await getChromium();
+      check("UI browser engine", true, chromium.kind);
       browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), args: ["--no-sandbox", "--no-proxy-server"] });
       const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
       const page = await ctx.newPage();
@@ -910,13 +1024,14 @@ export async function run({ base, db }) {
       const consentBox = page.locator('[data-testid="checkbox-rent-payment-consent"]');
       await consentBox.check();
       check("UI consent checkbox can be ticked", await consentBox.isChecked());
-      // Consent reset when dates change (quote amounts change).
+      // Cure 4: consent reset in-place when the form's own end date changes (no reload).
       const uiToLocal2 = new Date(new Date(inDays(47)).getTime() - new Date(inDays(47)).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-      await page.locator('[data-testid="input-rent-to"], input[type="datetime-local"]').last().fill(uiToLocal2).catch(() => {});
-      // Prefer the rent page's own date inputs if present; otherwise reload with new to=.
-      await openRentForm(page, uiFromLocal, uiToLocal2);
+      await page.locator('[data-testid="input-rent-to"]').fill(uiToLocal2);
+      await page.waitForTimeout(600);
       const consentAfterDate = page.locator('[data-testid="checkbox-rent-payment-consent"]');
-      check("UI consent reset after date/quote change (unticked)", !(await consentAfterDate.isChecked()), `checked=${await consentAfterDate.isChecked()}`);
+      check("UI consent reset after in-place date/quote change (unticked)", !(await consentAfterDate.isChecked()), `checked=${await consentAfterDate.isChecked()}`);
+      // Re-open form at the new dates so subsequent draft/card-setup legs use uiToLocal2.
+      await openRentForm(page, uiFromLocal, uiToLocal2);
 
       // Card-setup return: typed facts survive via draft.
       await page.locator('[data-testid="input-rent-licence"]').fill("UI75LICENCE");
@@ -929,7 +1044,15 @@ export async function run({ base, db }) {
       // Simulate return to rent with same car/dates (card-setup would redirect).
       await openRentForm(page, uiFromLocal, uiToLocal2);
       const licenceKept = await page.locator('[data-testid="input-rent-licence"]').inputValue();
+      const dobKept = await page.locator('[data-testid="input-rent-dob"]').inputValue();
+      const issuedKept = await page.locator('[data-testid="input-rent-licence-issued"]').inputValue();
+      const expiresKept = await page.locator('[data-testid="input-rent-licence-expires"]').inputValue();
       check("UI card-setup return keeps typed licence draft", licenceKept === "UI75LICENCE", licenceKept);
+      check("UI card-setup return keeps typed DOB draft", dobKept === "1990-01-15", dobKept);
+      check("UI card-setup return keeps typed licence issued draft", issuedKept === "2015-01-15", issuedKept);
+      check("UI card-setup return keeps typed licence expires draft", expiresKept === "2030-01-15", expiresKept);
+      const uploadLabel = await page.locator('[data-testid="button-rent-upload-licence"]').innerText().catch(() => "");
+      check("UI card-setup return keeps licence upload control", /Licence photo|licence/i.test(uploadLabel), uploadLabel);
       check("UI consent not silently pre-ticked after card-setup return",
         !(await page.locator('[data-testid="checkbox-rent-payment-consent"]').isChecked()),
         `checked=${await page.locator('[data-testid="checkbox-rent-payment-consent"]').isChecked()}`);
@@ -954,7 +1077,8 @@ export async function run({ base, db }) {
       }
       await page.click('[data-testid="button-rent-tab-mine"]');
       await page.waitForSelector('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]', { timeout: 15000 });
-      check("UI My rentals tab opens", true);
+      const mineVisible = await page.locator('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]').count();
+      check("UI My rentals tab opens", mineVisible > 0, `count=${mineVisible}`);
       if (plantId) {
         const confirmBtn = page.locator(`[data-testid="button-rental-confirm-card-${plantId}"]`);
         check("UI My rentals Confirm card shown for returned failed settlement", await confirmBtn.count() > 0, `count=${await confirmBtn.count()}`);
@@ -1000,6 +1124,28 @@ export async function run({ base, db }) {
         check("UI admin Retry settlement present for returned booking",
           settleCount > 0,
           `settle=${settleCount} row=${rowStatus.slice(0, 120)}`);
+        // Cure 4: click Retry settlement and prove money-once recovery (beyond-deposit once).
+        stub.state.declinePurpose = null;
+        const extrasBeforeAdmin = stub.charged(plantId, "rental_extras").length;
+        await page.locator(`[data-testid="button-settle-rental-${plantId}"]`).click();
+        await page.waitForTimeout(1200);
+        const afterSettle = ((await a.req("GET", "/api/admin/rental/bookings")).json ?? []).find((b) => b.id === plantId);
+        const extrasAfterAdmin = stub.charged(plantId, "rental_extras");
+        check("UI admin Retry settlement recovers once to closed with exact beyond-deposit charge",
+          afterSettle?.status === "closed"
+          && afterSettle?.paymentStatus === "settled"
+          && extrasAfterAdmin.length === extrasBeforeAdmin + 1
+          && extrasAfterAdmin[extrasAfterAdmin.length - 1].pi.amount === 5000,
+          JSON.stringify({ status: afterSettle?.status, ps: afterSettle?.paymentStatus, extras: extrasAfterAdmin.map((c) => c.pi.amount), before: extrasBeforeAdmin }));
+        // Second click must not charge again (money once).
+        const settleStill = await page.locator(`[data-testid="button-settle-rental-${plantId}"]`).count();
+        if (settleStill > 0) {
+          await page.locator(`[data-testid="button-settle-rental-${plantId}"]`).click();
+          await page.waitForTimeout(800);
+        }
+        check("UI admin Retry settlement money-once: no second extras charge",
+          stub.charged(plantId, "rental_extras").length === extrasBeforeAdmin + 1,
+          JSON.stringify(stub.charged(plantId, "rental_extras").map((c) => c.pi.amount)));
       }
 
       // Gate matrix via route mocks (unconfigured / no-card / expired / setup-unavailable-with-valid-card / outage).
@@ -1095,6 +1241,90 @@ export async function run({ base, db }) {
       check("UI outage gate is payments_outage",
         (await readGate()) === "payments_outage",
         await readGate());
+
+      // Cure 4 blocker 3: Chromium fleet draft/weeks/earnings/car walk (Profile).
+      await page.unroute("**/api/payment/methods").catch(() => {});
+      await page.unroute("**/api/payment/config").catch(() => {});
+      await db.query(
+        "UPDATE driver_car_assignments SET status='cancelled', cancel_reason='TEST cleanup before fleet UI' WHERE car_id=$1 AND status IN ('requested','assigned','active','ended')",
+        [carId],
+      ).catch(() => {});
+      await db.query("UPDATE users SET stripe_customer_id='cus_e2e_rent75', stripe_payment_method_id='pm_e2e_rent75' WHERE id=$1", [FIXTURES.driver.id]);
+      const fleetLoginStatus = await page.evaluate(async ({ email, password }) => {
+        await fetch("/api/csrf", { credentials: "include" });
+        const t = document.cookie.split("; ").find((c) => c.startsWith("csrf_token="))?.split("=")[1] ?? "";
+        await fetch("/api/auth/logout", { method: "POST", headers: { "X-CSRF-Token": decodeURIComponent(t) }, credentials: "include" }).catch(() => {});
+        await fetch("/api/csrf", { credentials: "include" });
+        const t2 = document.cookie.split("; ").find((c) => c.startsWith("csrf_token="))?.split("=")[1] ?? "";
+        return (await fetch("/api/auth/email-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": decodeURIComponent(t2) },
+          body: JSON.stringify({ email, password }),
+          credentials: "include",
+        })).status;
+      }, { email: FIXTURES.driver.email, password: PASSWORD });
+      check("UI fleet driver login", fleetLoginStatus === 200, `status=${fleetLoginStatus}`);
+      const fleetLive = await page.evaluate(async () => {
+        for (let i = 0; i < 40; i++) {
+          const r = await fetch("/api/auth/user", { credentials: "include" }).catch(() => null);
+          if (r && r.status === 200) {
+            const u = await r.json().catch(() => null);
+            if (u?.isDriver) return i;
+          }
+          await new Promise((res) => setTimeout(res, 250));
+        }
+        return -1;
+      });
+      check("UI fleet driver session live", fleetLive >= 0, `live=${fleetLive}`);
+      // Profile is a Home tab at `/`, not a `/profile` route — open it via pendingTab
+      // (same door as the every-button audit / FAB "open profile" event).
+      await page.evaluate(() => {
+        sessionStorage.setItem("pgride:pendingTab", "profile");
+        localStorage.setItem("pgride:lastMode", "driver");
+      });
+      await page.goto(`${srv.base}/`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="tab-profile"], [data-testid="text-user-name"], [data-testid="button-logout"]', { timeout: 30000 });
+      if (await page.locator('[data-testid="card-fleet-car-offer"], [data-testid="card-my-fleet-car"]').count() === 0) {
+        const tab = page.locator('[data-testid="tab-profile"]');
+        if (await tab.count()) await tab.click();
+      }
+      await page.waitForSelector('[data-testid="card-fleet-car-offer"], [data-testid="card-my-fleet-car"]', { timeout: 25000 });
+      check("UI fleet card on Profile", await page.locator('[data-testid="card-fleet-car-offer"], [data-testid="card-my-fleet-car"]').count() > 0);
+      const seeCars = page.locator('[data-testid="button-driver-rent-car"]');
+      if (await seeCars.count()) {
+        // Open the offer form if weeks input is not yet visible.
+        if (!(await page.locator('[data-testid="input-fleet-weeks"]').count())) {
+          await seeCars.click();
+        }
+      }
+      await page.waitForSelector('[data-testid="input-fleet-weeks"]', { timeout: 20000 });
+      check("UI fleet form opens with weeks input", await page.locator('[data-testid="input-fleet-weeks"]').count() > 0);
+      await page.locator('[data-testid="input-fleet-weeks"]').fill("2");
+      await page.waitForTimeout(500);
+      // Weeks change triggers offer refetch — wait for the car row.
+      await page.waitForSelector(`[data-testid="row-fleet-offer-${carId}"]`, { timeout: 20000 }).catch(() => {});
+      const weeksVal = await page.locator('[data-testid="input-fleet-weeks"]').inputValue();
+      check("UI fleet weeks set to 2", weeksVal === "2", weeksVal);
+      const earnBox = page.locator('[data-testid="checkbox-fleet-rent-from-earnings"]');
+      check("UI fleet earnings checkbox present", await earnBox.count() > 0);
+      if (await earnBox.count()) {
+        await earnBox.check();
+        check("UI fleet earnings checkbox ticked", await earnBox.isChecked());
+      }
+      const offerRow = page.locator(`[data-testid="row-fleet-offer-${carId}"]`);
+      check("UI fleet car offer row present", await offerRow.count() > 0, `carId=${carId}`);
+      if (await offerRow.count()) {
+        const consentFleet = page.locator(`[data-testid="checkbox-fleet-payment-consent-${carId}"]`);
+        await consentFleet.check();
+        check("UI fleet per-car consent ticked", await consentFleet.isChecked());
+        await page.locator('[data-testid="input-fleet-weeks"]').fill("1");
+        await page.waitForTimeout(500);
+        check("UI fleet consent reset after weeks change", !(await consentFleet.isChecked()), `checked=${await consentFleet.isChecked()}`);
+        await consentFleet.check();
+        const askBtn = page.locator(`[data-testid="button-ask-fleet-car-${carId}"]`);
+        check("UI fleet Ask enabled after consent", !(await askBtn.isDisabled()), `disabled=${await askBtn.isDisabled()}`);
+      }
+
       await ctx.close();
     } catch (e) {
       check("Chromium rental UI audit ran", false, String(e?.message ?? e).split("\n")[0]);
