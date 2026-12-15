@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { writeFileSync } from "node:fs";
 import { Session, check, section, startServer, stopServer, FIXTURES, PASSWORD, tinyPng, rentBookWithConsent, rentalPaymentConsent, driverRentPaymentConsent, settlementRecoveryPaymentConsent, driverReturnPaymentConsent } from "./harness.mjs";
 import { getChromium } from "./chromeCdp.mjs";
 
@@ -1045,7 +1046,10 @@ export async function run({ base, db }) {
       await page.locator('[data-testid="input-rent-licence-issued"]').fill("2015-01-15");
       await page.locator('[data-testid="input-rent-licence-expires"]').fill("2030-01-15");
       // Upload a real 1×1 PNG through the native file input (ObjectUploader).
+      // Test-only: write the specimen here — /tmp is not durable across agents,
+      // and cure 5 left the path assumed without creating the bytes (WO #11375 cure 6).
       const licencePngPath = "/tmp/wo11375-licence.png";
+      writeFileSync(licencePngPath, tinyPng());
       await page.locator('[data-testid="input-file-native"]').setInputFiles(licencePngPath);
       await page.waitForTimeout(1200);
       const uploadLabelBefore = await page.locator('[data-testid="button-rent-upload-licence"]').innerText().catch(() => "");
