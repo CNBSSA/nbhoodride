@@ -193,24 +193,32 @@ export async function run({ base, db, server }) {
   const bareBroken = await admin.req("POST", "/api/admin/rental/cars", {
     make: "TEST", model: "Broken", year: new Date().getUTCFullYear() - 2, color: "Gray",
     licensePlate: "WO11374B", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
+  });
+  const brokenId = bareBroken.json?.id;
+  check("broken-path fleet car is created hidden (POST never lists)", bareBroken.status === 200 && bareBroken.json?.status === "hidden" && brokenId, JSON.stringify(bareBroken.json?.status));
+  const listedBroken = await admin.req("PATCH", `/api/admin/rental/cars/${brokenId}`, {
     vin: "WO11374BROKEN001", photos: fourPlusGhost, status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
-  const brokenId = bareBroken.json?.id;
+  check("broken-path car lists through the update door", listedBroken.status === 200 && listedBroken.json?.status === "listed", JSON.stringify(listedBroken.json?.problems ?? listedBroken.json?.status));
   await db.query("DELETE FROM stored_objects WHERE id = $1", [ghostId]);
   check("ghost marketing object removed from store (404 reachable)", (await visitor.head(ghostUpload.path)).status === 404, ghostUpload.path);
 
   const bareDup = await admin.req("POST", "/api/admin/rental/cars", {
     make: "TEST", model: "DupUrls", year: new Date().getUTCFullYear() - 2, color: "Gray",
     licensePlate: "WO11374D", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
+  });
+  const dupId = bareDup.json?.id;
+  check("duplicate-url fleet car is created hidden", bareDup.status === 200 && bareDup.json?.status === "hidden" && dupId, JSON.stringify(bareDup.json?.status));
+  const listedDup = await admin.req("PATCH", `/api/admin/rental/cars/${dupId}`, {
     vin: "WO11374DUPURL001", photos: dupRequest.concat(marketing[2].path, marketing[3].path), status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
-  const dupId = bareDup.json?.id;
+  check("duplicate-url car lists through the update door", listedDup.status === 200 && listedDup.json?.status === "listed", JSON.stringify(listedDup.json?.problems ?? listedDup.json?.status));
   const dupStored = (await admin.req("GET", "/api/admin/rental/cars")).json?.find((c) => c.id === dupId);
   check("server dedupes duplicate photo paths on the car record", dupStored?.photos?.length === 4, JSON.stringify(dupStored?.photos));
   check("UI gallery layer still walks 3 duplicate-url slides", rentalGalleryEntries(dupRequest).length === 3, String(rentalGalleryEntries(dupRequest).length));
@@ -219,18 +227,23 @@ export async function run({ base, db, server }) {
   check("single-photo gallery has no carousel navigation", !rentalGalleryHasNavigation(1));
 
   section("Handover car — separate dates from gallery UI");
-  const handPhotos = [await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg")];
-  check("four fictitious handover photos upload", handPhotos.every(Boolean));
+  const handMarketingPhotos = [await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg")];
+  const collectPhotos = [await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg"), await upload(admin, "jpeg")];
+  check("four marketing and four collection handover specimens upload (distinct)", handMarketingPhotos.every(Boolean) && collectPhotos.every(Boolean)
+    && handMarketingPhotos.every((m, i) => m.path !== collectPhotos[i].path));
   const bareHandover = await admin.req("POST", "/api/admin/rental/cars", {
     make: "TEST", model: "Handover", year: new Date().getUTCFullYear() - 2, color: "Blue",
     licensePlate: "WO11374H", dailyPrice: 55, deposit: 250, milesPerDay: 150, extraMileFee: 0.55, lateHourFee: 15,
-    vin: "WO11374HANDOVER1", photos: handPhotos.map((p) => p.path), status: "listed",
+  });
+  const handoverCarId = bareHandover.json?.id;
+  check("handover fleet car POST is hidden", bareHandover.status === 200 && bareHandover.json?.status === "hidden" && handoverCarId, JSON.stringify(bareHandover.json?.status));
+  const listedHandover = await admin.req("PATCH", `/api/admin/rental/cars/${handoverCarId}`, {
+    vin: "WO11374HANDOVER1", photos: handMarketingPhotos.map((p) => p.path), status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
   });
-  const handoverCarId = bareHandover.json?.id;
-  check("separate handover fleet car lists", bareHandover.status === 200 && bareHandover.json?.status === "listed" && handoverCarId, JSON.stringify(bareHandover.json?.status));
+  check("separate handover fleet car lists through update door", listedHandover.status === 200 && listedHandover.json?.status === "listed", JSON.stringify(listedHandover.json?.problems ?? listedHandover.json?.status));
   check("gallery car still free on gallery dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(galleryFrom)}&to=${encodeURIComponent(galleryTo)}`)).json?.some((c) => c.id === carId));
   check("handover car free on handover dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(handoverFrom)}&to=${encodeURIComponent(handoverTo)}`)).json?.some((c) => c.id === handoverCarId));
 
@@ -242,7 +255,10 @@ export async function run({ base, db, server }) {
   check("rider requests the handover rental", reqBooking.status === 200 && bookingId, JSON.stringify(reqBooking.json?.message ?? reqBooking.json));
   const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/confirm`, {});
   check("admin confirms the handover booking", confirmed.status === 200 && confirmed.json?.status === "confirmed", `${confirmed.status} ${JSON.stringify(confirmed.json?.status ?? confirmed.json?.message)}`);
-  const collectPaths = handPhotos.map((p) => p.path);
+  const collectPaths = collectPhotos.map((p) => p.path);
+  check("collection handover photo is not the same object as marketing on the listed car", !handMarketingPhotos.some((m) => m.path === collectPaths[0]));
+  check("signed-out visitor may GET listed marketing on handover car", (await visitor.req("GET", handMarketingPhotos[0].path)).status === 200);
+  check("signed-out visitor cannot open collection handover photo (not on car record)", (await visitor.req("GET", collectPaths[0])).status === 401);
   await db.query(
     `UPDATE rental_bookings SET status='collected', collected_at=NOW(), collect_odometer=12000, collect_photos=$2::jsonb,
       charge_intent_id='pi_e2e_wo11374', deposit_intent_id='pi_e2e_wo11374_dep', payment_status='charged', payment_error=NULL WHERE id=$1`,
@@ -271,24 +287,35 @@ export async function run({ base, db, server }) {
   section("Private owner — My cars door and no-photo surface");
   const ownerEmail = `e2e-wo11374-owner-${Date.now()}@example.com`;
   const owner = new Session(base); await owner.csrf();
-  await owner.req("POST", "/api/auth/signup", {
+  const ownerSignup = await owner.req("POST", "/api/auth/signup", {
     email: ownerEmail, password: "Str0ng!Pass123", firstName: "Pat", lastName: "Owner", phone: "2405550199",
     termsAccepted: true, privacyAccepted: true,
   });
-  const { rows: [ownerUser] } = await db.query("SELECT id FROM users WHERE email=$1", [ownerEmail]);
-  await admin.req("POST", `/api/admin/users/${ownerUser.id}/approve`, {});
-  await owner.login(ownerEmail, "Str0ng!Pass123");
+  check("owner signup succeeds pending approval", ownerSignup.status === 200 && ownerSignup.json?.pendingApproval === true && ownerSignup.json?.user?.email?.toLowerCase() === ownerEmail.toLowerCase(), JSON.stringify(ownerSignup.json?.message ?? ownerSignup.status));
+  const { rows: [ownerUser] } = await db.query("SELECT id FROM users WHERE email=$1", [ownerEmail.toLowerCase()]);
+  const ownerApprove = await admin.req("POST", `/api/admin/users/${ownerUser.id}/approve`, {});
+  check("admin approves the owner account", ownerApprove.status === 200, `${ownerApprove.status} ${JSON.stringify(ownerApprove.json?.message)}`);
+  const ownerLogin = await owner.login(ownerEmail, "Str0ng!Pass123");
+  check("owner signs in after approval", ownerLogin.status === 200, `${ownerLogin.status} ${JSON.stringify(ownerLogin.json?.message)}`);
   const ownerPhotos = [await upload(owner, "png"), await upload(owner, "png"), await upload(owner, "png"), await upload(owner, "png")];
-  const ownerPapers = { registrationDocUrl: await upload(owner, "pdf"), insuranceDocUrl: await upload(owner, "pdf"), inspectionDocUrl: await upload(owner, "pdf"), ownershipDocUrl: await upload(owner, "pdf") };
-  await owner.req("PUT", "/api/rent/owner-payout", { payoutMethod: "zelle", payoutDetails: ownerEmail });
+  const ownerRegDoc = await upload(owner, "pdf");
+  const ownerInsDoc = await upload(owner, "pdf");
+  const ownerInspDoc = await upload(owner, "pdf");
+  const ownerOwnDoc = await upload(owner, "pdf");
+  const ownerPayout = await owner.req("PUT", "/api/rent/owner-payout", { payoutMethod: "zelle", payoutDetails: ownerEmail });
+  check("owner payout method is saved", ownerPayout.status === 200, `${ownerPayout.status} ${JSON.stringify(ownerPayout.json?.message)}`);
   const ownerCar = await owner.req("POST", "/api/rent/my-cars", {
     make: "TEST", model: "NoPhoto", year: new Date().getUTCFullYear() - 3, color: "Green", seats: 5, licensePlate: "WO11374O",
-    vin: "WO11374OWNER0001", dailyPrice: 55, deposit: 250, milesPerDay: 150, photos: ownerPhotos.map((p) => p.path), ...ownerPapers,
+    vin: "WO11374OWNER0001", dailyPrice: 55, deposit: 250, milesPerDay: 150, photos: ownerPhotos.map((p) => p.path),
+    registrationDocUrl: ownerRegDoc.path, insuranceDocUrl: ownerInsDoc.path, inspectionDocUrl: ownerInspDoc.path, ownershipDocUrl: ownerOwnDoc.path,
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "12 Elm St, Bowie, MD" },
   });
   const ownerCarId = ownerCar.json?.id;
-  await admin.req("POST", `/api/admin/rental/cars/${ownerCarId}/review`, { decision: "approve" });
+  check("owner creates private car with path strings on document fields", ownerCar.status === 200 && ownerCar.json?.ownerKind === "private" && ownerCar.json?.reviewStatus === "pending" && ownerCar.json?.status === "hidden" && ownerCarId
+    && ownerCar.json?.registrationDocUrl === ownerRegDoc.path, JSON.stringify(ownerCar.json?.message ?? ownerCar.json?.registrationDocUrl));
+  const ownerReview = await admin.req("POST", `/api/admin/rental/cars/${ownerCarId}/review`, { decision: "approve" });
+  check("PG Ride approves owner car papers", ownerReview.status === 200 && ownerReview.json?.reviewStatus === "approved", `${ownerReview.status} ${JSON.stringify(ownerReview.json?.reviewStatus)}`);
   await db.query("UPDATE rental_cars SET photos='[]'::jsonb WHERE id=$1", [ownerCarId]);
   check("owner car row has zero marketing photos in API", ((await owner.req("GET", "/api/rent/my-cars")).json?.cars?.find((c) => c.id === ownerCarId)?.photos ?? ["x"]).length === 0);
 
