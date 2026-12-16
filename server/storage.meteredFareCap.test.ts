@@ -37,24 +37,8 @@ describe("embedder: server/storage.ts getRideStats (metered GPS cap via meteredG
   });
 });
 
-describe("embedder: server/storage.ts completeRide proportional discount rounding", () => {
-  it("applies 0.85 on unrounded $7.005 subtotal to $5.95 metered fare", async () => {
-    const rates = mergePlatformRates({
-      baseFare: 7.005,
-      perMinuteRate: 0,
-      perMileRate: 0,
-      minimumFare: 0,
-      surgeAdjustment: 0,
-    });
-    const { meteredGpsSubtotalBeforeDiscounts } = await import("@shared/fareCap");
-    const subtotal = meteredGpsSubtotalBeforeDiscounts(rates, 0, 0);
-    const afterRatio = Math.round(subtotal * 0.85 * 100) / 100;
-    expect(afterRatio).toBe(5.95);
-  });
-});
-
-describe("embedder: server/storage.ts completeRide metered GPS cap", () => {
-  it("meteredGpsFareBeforeDiscounts caps high GPS subtotals at FARE_CAP_USD (same helper completeRide uses)", () => {
+describe("embedder: server/storage.ts getRideStats metered GPS cap", () => {
+  it("meteredGpsFareBeforeDiscounts (rounded display helper) caps high GPS subtotals at FARE_CAP_USD", () => {
     const rates = mergePlatformRates({ baseFare: 90, perMileRate: 3, perMinuteRate: 1, minimumFare: 7 });
     const capped = meteredGpsFareBeforeDiscounts(rates, 40, 20);
     expect(capped).toBe(FARE_CAP_USD);

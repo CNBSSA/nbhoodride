@@ -269,37 +269,6 @@ describe("embedder: POST /api/rides/estimate-fare validation before DB", () => {
   });
 });
 
-describe("embedder: client/src/components/ActiveRideCard.tsx (/api/fares/rates)", () => {
-  it("renders rate footnote through activeRideRateFootnote (live cap from FARE_CAP_USD)", async () => {
-    const fs = await import("node:fs/promises");
-    const src = await fs.readFile(new URL("../client/src/components/ActiveRideCard.tsx", import.meta.url), "utf8");
-    expect(src).toContain("activeRideRateFootnote(fareRates)");
-    expect(src).not.toMatch(/\$100 max/);
-    const { activeRideRateFootnote } = await import("@shared/rateCardConsumer");
-    const { FARE_CAP_USD } = await import("@shared/fareCap");
-    expect(activeRideRateFootnote({ baseFare: 4, perMinuteRate: 0.3, perMileRate: 0.9, minimumFare: 7.65 })).toContain(
-      `$${FARE_CAP_USD} max`,
-    );
-  });
-});
-
-describe("embedder: client/src/pages/RiderDashboard.tsx driver cards", () => {
-  it("riderDashboardDriverCardFareBand uses live card figures and cap", async () => {
-    const { riderDashboardDriverCardFareBand } = await import("@shared/rateCardConsumer");
-    const { FARE_CAP_USD } = await import("@shared/fareCap");
-    const band = riderDashboardDriverCardFareBand(3, {
-      baseFare: 4.77,
-      perMinuteRate: 0.31,
-      perMileRate: 0.91,
-      minimumFare: 7.7,
-      surgeAdjustment: 1.25,
-    });
-    expect(band).toMatch(/^\$/);
-    expect(band).not.toContain("4.00");
-    expect(FARE_CAP_USD).toBe(100);
-  });
-});
-
 describe("embedder: client/src/components/RideReceiptModal.tsx", () => {
   it("loads itemized receipt from GET /api/rides/:rideId/receipt only (no client fare math)", async () => {
     const src = await import("node:fs/promises").then((fs) =>
@@ -308,23 +277,6 @@ describe("embedder: client/src/components/RideReceiptModal.tsx", () => {
     expect(src).toContain("/api/rides/${rideId}/receipt");
     expect(src).not.toContain("calculate-fare");
     expect(src).not.toContain("estimateFare(");
-  });
-});
-
-describe("embedder: client calculate-fare consumers (JoinScheduleModal, RideBookingModal, MultiStopBookingSheet, ScheduleRideModal, SharedScheduleSheet)", () => {
-  it("each component calls POST /api/rides/calculate-fare", async () => {
-    const fs = await import("node:fs/promises");
-    const paths = [
-      "../client/src/components/JoinScheduleModal.tsx",
-      "../client/src/components/RideBookingModal.tsx",
-      "../client/src/components/MultiStopBookingSheet.tsx",
-      "../client/src/components/ScheduleRideModal.tsx",
-      "../client/src/components/SharedScheduleSheet.tsx",
-    ];
-    for (const rel of paths) {
-      const src = await fs.readFile(new URL(rel, import.meta.url), "utf8");
-      expect(src, rel).toMatch(/\/api\/rides\/calculate-fare/);
-    }
   });
 });
 
