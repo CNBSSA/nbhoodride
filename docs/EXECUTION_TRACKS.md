@@ -344,4 +344,18 @@ Decisions, credentials, or approvals only you can provide. Agent prepares; you f
 
 **Delivered:** Standalone `/admin/setup` reads `csrf_token` and sends `X-CSRF-Token`. Endpoint not exempted; setup-token / complexity / authLimiter / already-exists guards unchanged. Funnel CNBSSA/work-orders #839; register row 37.
 
+### WO #11155 Keith Gate 1 narrow cure — Post-implementation audit (2026-12-16)
+
+| Gate | Result |
+|------|--------|
+| Refs at start | branch `f4e943f892d816115b8ae273445528cc97c63eec`; develop `f7419f74a7ae1e539c6767c58dd67760d6bbbe20`; main `1f2a12ee85287d42e172ebf0b78e1bb9f6663f40` — matched gate; not moved |
+| Keith blockers | All four confirmed at head (hand-mounted suites; incomplete guards/impact; tracked in-place mutations; CI fence incomplete) |
+| Cure 1 | `registerAdminSetupHttp` / `createGeneralLimiter` / `createAuthLimiter` are the production registration used by `registerRoutes`; wiring tests call them after `csrfMiddleware` (index order); limiter behaviour exercised |
+| Cure 2 | Non-admin upgrade, SUPER_ADMIN_EMAIL absent, malformed body, full creation fields, health/ready POST exemptions, ungrouped embedder regressions |
+| Cure 3 | Removed tracked `scripts/wo-11155-mutations.mjs`; mutations run external/temporary only; 5/5 FAIL then restored green |
+| Cure 4 | Eight Actions workflows named (tree has 7 YAMLs; `cleanup-merged-branches` still active in API); Journey Tests steps named; `npm run check` shows only three `@sentry/node` errors |
+| `npm test` | Pass — 734 (was 691 at prior head) |
+| Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; creation `virtualCardBalance` `"1000.00"` pinned |
+| Track B | Unchanged; no PR (autoCreatePr false) |
+
 *Update this file at the end of every autonomous engagement.*

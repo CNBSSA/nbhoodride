@@ -6,8 +6,11 @@ import { db } from "./db";
 import { featureFlags } from "./featureFlags";
 import { setupAuth, isAuthenticated, getSession } from "./replitAuth";
 import { csrfTokenEndpoint } from "./csrfProtection";
-import { getAdminSetupPageHtml } from "./adminSetupPage";
-import { handleSetupSuperAdmin } from "./adminSetup";
+import {
+  createAuthLimiter,
+  createGeneralLimiter,
+  registerAdminSetupHttp,
+} from "./adminSetupHttp";
 import * as passwordPolicy from "./passwordPolicy";
 import { ObjectStorageService, ObjectNotFoundError, STORAGE_AVAILABLE } from "./objectStorage";
 import { randomUUID } from "crypto";
@@ -467,19 +470,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // 2026-08-24. 2000/15min (~2.2 req/s sustained) is far above any legitimate
   // client cadence while still stopping runaway loops and scraping; auth/AI/
   // chat/guardian endpoints keep their own much tighter limiters.
-  const generalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    // GENERAL_RATE_LIMIT_MAX: the every-button audit presses hundreds of
-    // buttons against one account in minutes and would trip this; the e2e
-    // harness raises it. Never set it on Railway.
-    max: Number(process.env.GENERAL_RATE_LIMIT_MAX) || 2000,
-    standardHeaders: true,
-    legacyHeaders: false,
-    keyGenerator: (req: any) =>
-      req.session?.userId || req.session?.testUserId || req.user?.claims?.sub || ipKeyGenerator(req.ip),
-    message: { message: "Too many requests, please try again later." },
-    // NOTE: No skip for /api/admin — all endpoints are rate-limited
-  });
+  // GENERAL_RATE_LIMIT_MAX: the every-button audit presses hundreds of
+  // buttons against one account in minutes and would trip this; the e2e
+  // harness raises it. Never set it on Railway.
+  // Factories live in adminSetupHttp so wiring tests exercise the same
+  // generalLimiter / authLimiter registerRoutes mounts for setup.
+  const generalLimiter = createGeneralLimiter();
 
   const aiLimiter = rateLimit({
     windowMs: 60 * 1000, // 1 minute
@@ -501,14 +497,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Brute-force on a single account is already handled by the per-account
   // lockout (R-L5, 5 wrong passwords → 15-min lock), so this IP limiter only
   // needs to blunt high-volume guessing, and can be far more generous.
-  const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 50, // 50 FAILED auth attempts per IP / 15 min
-    skipSuccessfulRequests: true,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { message: "Too many failed attempts from this network. Please wait a few minutes and try again." },
-  });
+  const authLimiter = createAuthLimiter();
 
   // Per-user (falls back to per-IP) limiter for /api/mobility/intent.
   // Without this a single authenticated account could spam unbounded
@@ -615,16 +604,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Email/Password Authentication Routes
   // POST /api/auth/signup - Register new user
 
-  // GET /admin/setup - HTML form for resetting the super admin password from a browser
-  app.get('/admin/setup', (_req, res) => {
-    res.setHeader('Content-Type', 'text/html');
-    res.send(getAdminSetupPageHtml());
-  });
-
-  // Super admin setup - requires setup token and user-provided password
-  app.post('/api/admin/setup-super-admin', async (req, res) => {
-    await handleSetupSuperAdmin(req, res, { storage });
-  });
+  // GET /admin/setup + POST /api/admin/setup-super-admin — production registration
+  // (server/adminSetupHttp.ts). Wiring tests call the same export.
+  registerAdminSetupHttp(app, { storage });
 
   // Password complexity helper now lives in ./passwordPolicy so it's
   // importable from tests. Closure-scoped re-export kept for in-file usage.

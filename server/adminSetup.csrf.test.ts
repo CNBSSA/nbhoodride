@@ -1,21 +1,34 @@
 /**
- * WO #11155 — Super Admin Setup CSRF.
- * Disposable seam only: fictitious token/email/password, in-memory storage.
- * No real credentials. virtualCardBalance creation pin stays "1000.00".
+ * WO #11155 — Super Admin Setup CSRF (Keith Gate 1 cure).
+ *
+ * Production entry path: csrfMiddleware (server/index.ts) + createGeneralLimiter /
+ * createAuthLimiter / registerAdminSetupHttp (same exports registerRoutes uses).
+ * Fictitious disposable data only. virtualCardBalance creation pin stays "1000.00".
  */
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import express from "express";
 import type { Server } from "http";
 import { AddressInfo } from "net";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Script, createContext } from "node:vm";
+import bcrypt from "bcrypt";
 import { csrfMiddleware } from "./csrfProtection";
 import { getAdminSetupPageHtml } from "./adminSetupPage";
 import { handleSetupSuperAdmin, type SetupStorage } from "./adminSetup";
-import { Script, createContext } from "node:vm";
+import {
+  createAuthLimiter,
+  createGeneralLimiter,
+  mountAdminSetupRateLimiters,
+  registerAdminSetupHttp,
+} from "./adminSetupHttp";
 
 const DISP_TOKEN = "disp-setup-token-wo11155";
 const DISP_EMAIL = "wo11155-super@example.test";
 const DISP_PASSWORD = "DispPass1!";
 const WEAK_PASSWORD = "short";
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 function cookieFrom(res: Response): string | undefined {
   const set = (res.headers as any).getSetCookie?.() as string[] | undefined;
@@ -24,16 +37,29 @@ function cookieFrom(res: Response): string | undefined {
   return raw?.split(";")[0].slice("csrf_token=".length);
 }
 
-function memoryStorage(seed?: any): SetupStorage & { users: Map<string, any>; updatePasswordCalls: number } {
+function memoryStorage(seed?: any): SetupStorage & {
+  users: Map<string, any>;
+  updatePasswordCalls: number;
+  adminUpdateCalls: Array<Record<string, unknown>>;
+  createUserCalls: Array<Record<string, unknown>>;
+} {
   const users = new Map<string, any>();
   if (seed) users.set(String(seed.email).toLowerCase(), { ...seed });
-  const api: SetupStorage & { users: Map<string, any>; updatePasswordCalls: number } = {
+  const api: SetupStorage & {
+    users: Map<string, any>;
+    updatePasswordCalls: number;
+    adminUpdateCalls: Array<Record<string, unknown>>;
+    createUserCalls: Array<Record<string, unknown>>;
+  } = {
     users,
     updatePasswordCalls: 0,
+    adminUpdateCalls: [],
+    createUserCalls: [],
     async getUserByEmail(email) {
       return users.get(email.toLowerCase());
     },
     async adminUpdateUser(id, updates) {
+      api.adminUpdateCalls.push({ id, ...updates });
       for (const u of users.values()) {
         if (u.id === id) Object.assign(u, updates);
       }
@@ -46,6 +72,7 @@ function memoryStorage(seed?: any): SetupStorage & { users: Map<string, any>; up
       }
     },
     async createUser(user) {
+      api.createUserCalls.push({ ...user });
       const row = { id: "disp-created", ...user };
       users.set(String(user.email).toLowerCase(), row);
       return row;
@@ -53,6 +80,55 @@ function memoryStorage(seed?: any): SetupStorage & { users: Map<string, any>; up
   };
   return api;
 }
+
+/** Index-order CSRF + production registerAdminSetupHttp + real limiter factories. */
+async function listenProductionSetupApp(opts: {
+  storage: SetupStorage;
+  env: NodeJS.ProcessEnv;
+  hashRounds?: number;
+  generalMax?: number;
+  authMax?: number;
+}): Promise<{ server: Server; base: string }> {
+  const app = express();
+  app.set("trust proxy", 1);
+  // server/index.ts order: body parser then csrfMiddleware, then registerRoutes mounts.
+  app.use(express.json({ limit: "1mb" }));
+  app.use(csrfMiddleware);
+  mountAdminSetupRateLimiters(app, {
+    general: createGeneralLimiter(opts.generalMax),
+    auth: createAuthLimiter(opts.authMax),
+  });
+  registerAdminSetupHttp(app, {
+    storage: opts.storage,
+    env: opts.env,
+    hashRounds: opts.hashRounds ?? 4,
+  });
+  const server = await new Promise<Server>((resolve) => {
+    const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { server, base };
+}
+
+describe("production registration seam (registerRoutes uses registerAdminSetupHttp)", () => {
+  it("routes.ts imports and calls registerAdminSetupHttp (not an inline hand-remount)", () => {
+    const routesSrc = readFileSync(join(ROOT, "server/routes.ts"), "utf8");
+    expect(routesSrc).toMatch(/from\s+["']\.\/adminSetupHttp["']/);
+    expect(routesSrc).toContain("registerAdminSetupHttp(app, { storage })");
+    expect(routesSrc).toContain("createGeneralLimiter()");
+    expect(routesSrc).toContain("createAuthLimiter()");
+    expect(routesSrc).not.toMatch(/app\.get\(\s*['"]\/admin\/setup['"]/);
+    expect(routesSrc).not.toMatch(/app\.post\(\s*['"]\/api\/admin\/setup-super-admin['"]/);
+  });
+
+  it("server/index.ts mounts csrfMiddleware before registerRoutes", () => {
+    const indexSrc = readFileSync(join(ROOT, "server/index.ts"), "utf8");
+    const csrfAt = indexSrc.indexOf("app.use(csrfMiddleware)");
+    const routesAt = indexSrc.indexOf("await registerRoutes(app)");
+    expect(csrfAt).toBeGreaterThan(0);
+    expect(routesAt).toBeGreaterThan(csrfAt);
+  });
+});
 
 describe("GET /admin/setup page CSRF wiring", () => {
   it("page fetch actually sends header matching cookie (executed page script)", async () => {
@@ -111,48 +187,54 @@ describe("GET /admin/setup page CSRF wiring", () => {
   });
 });
 
-describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => {
+describe("POST /api/admin/setup-super-admin via production registerAdminSetupHttp", () => {
   let server: Server;
   let base = "";
   let storage = memoryStorage();
 
   beforeAll(async () => {
     storage = memoryStorage();
-    const app = express();
-    app.set("trust proxy", 1);
-    app.use(express.json());
-    app.use(csrfMiddleware);
-    app.get("/admin/setup", (_req, res) => {
-      res.setHeader("Content-Type", "text/html");
-      res.send(getAdminSetupPageHtml());
+    const boot = await listenProductionSetupApp({
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      hashRounds: 4,
+      generalMax: 2000,
+      authMax: 50,
     });
-    app.post("/api/admin/setup-super-admin", async (req, res) => {
-      await handleSetupSuperAdmin(req, res, {
-        storage,
-        env: {
-          SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
-          SUPER_ADMIN_EMAIL: DISP_EMAIL,
-        } as NodeJS.ProcessEnv,
-        hashRounds: 4,
-      });
-    });
-
-    await new Promise<void>((resolve) => {
-      server = app.listen(0, "127.0.0.1", () => resolve());
-    });
-    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    server = boot.server;
+    base = boot.base;
   });
 
   afterAll(async () => {
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   });
 
+  beforeEach(() => {
+    storage.users.clear();
+    storage.updatePasswordCalls = 0;
+    storage.adminUpdateCalls = [];
+    storage.createUserCalls = [];
+  });
+
   async function csrfPair() {
     const boot = await fetch(`${base}/admin/setup`);
+    expect(boot.status).toBe(200);
+    expect(boot.headers.get("content-type") ?? "").toMatch(/text\/html/);
     const token = cookieFrom(boot)!;
     expect(token).toMatch(/^[a-f0-9]{64}$/);
     return token;
   }
+
+  it("GET /admin/setup returns html and issues csrf_token cookie", async () => {
+    const token = await csrfPair();
+    expect(token).toHaveLength(64);
+    const html = await (await fetch(`${base}/admin/setup`)).text();
+    expect(html).toContain("Super Admin Setup");
+    expect(html).toContain("X-CSRF-Token");
+  });
 
   it("missing CSRF refused 403", async () => {
     const token = await csrfPair();
@@ -165,7 +247,7 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
     expect((await res.json()).csrfFailed).toBe(true);
   });
 
-  it("wrong CSRF refused", async () => {
+  it("wrong CSRF refused 403", async () => {
     const token = await csrfPair();
     const res = await fetch(`${base}/api/admin/setup-super-admin`, {
       method: "POST",
@@ -179,8 +261,7 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
     expect(res.status).toBe(403);
   });
 
-  it("correct CSRF+valid fictitious setup token succeeds in disposable seam", async () => {
-    storage.users.clear();
+  it("correct CSRF+valid fictitious setup token succeeds with full creation fields", async () => {
     const token = await csrfPair();
     const res = await fetch(`${base}/api/admin/setup-super-admin`, {
       method: "POST",
@@ -197,6 +278,14 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
     const created = storage.users.get(DISP_EMAIL.toLowerCase());
     expect(created?.virtualCardBalance).toBe("1000.00");
     expect(created?.isSuperAdmin).toBe(true);
+    expect(created?.isAdmin).toBe(true);
+    expect(created?.isApproved).toBe(true);
+    expect(created?.isVerified).toBe(true);
+    expect(created?.firstName).toBe("Super");
+    expect(created?.lastName).toBe("Admin");
+    expect(created?.email).toBe(DISP_EMAIL);
+    expect(created?.password).toMatch(/^\$2[aby]?\$/);
+    expect(storage.createUserCalls[0]?.virtualCardBalance).toBe("1000.00");
   });
 
   it("invalid setup token refused", async () => {
@@ -231,8 +320,6 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
 
   it("existing super admin unchanged/no password change", async () => {
     const priorHash = "prior-hash-unchanged";
-    storage.users.clear();
-    storage.updatePasswordCalls = 0;
     storage.users.set(DISP_EMAIL.toLowerCase(), {
       id: "existing-sa",
       email: DISP_EMAIL,
@@ -253,29 +340,103 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
     expect(res.status).toBe(200);
     expect((await res.json()).message).toBe("Super Admin already exists");
     expect(storage.updatePasswordCalls).toBe(0);
+    expect(storage.adminUpdateCalls).toHaveLength(0);
     expect(storage.users.get(DISP_EMAIL.toLowerCase())?.password).toBe(priorHash);
   });
 
-  it("setup token env absent still 403 (guard not weakened)", async () => {
-    const app2 = express();
-    app2.use(express.json());
-    app2.use(csrfMiddleware);
-    app2.get("/ping", (_req, res) => res.json({ ok: true }));
-    app2.post("/api/admin/setup-super-admin", async (req, res) => {
-      await handleSetupSuperAdmin(req, res, {
-        storage: memoryStorage(),
-        env: { SUPER_ADMIN_EMAIL: DISP_EMAIL } as NodeJS.ProcessEnv,
-        hashRounds: 4,
-      });
+  it("existing non-admin upgrade sets all flags and changes hash", async () => {
+    const priorHash = await bcrypt.hash("OldPass1!", 4);
+    storage.users.set(DISP_EMAIL.toLowerCase(), {
+      id: "existing-rider",
+      email: DISP_EMAIL,
+      isSuperAdmin: false,
+      isAdmin: false,
+      isApproved: false,
+      isVerified: false,
+      password: priorHash,
     });
-    const s2 = await new Promise<Server>((resolve) => {
-      const srv = app2.listen(0, "127.0.0.1", () => resolve(srv));
+    const token = await csrfPair();
+    const res = await fetch(`${base}/api/admin/setup-super-admin`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `csrf_token=${token}`,
+        "X-CSRF-Token": token,
+      },
+      body: JSON.stringify({ token: DISP_TOKEN, password: DISP_PASSWORD }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).message).toBe("Existing account upgraded to Super Admin");
+    expect(storage.adminUpdateCalls).toEqual([
+      {
+        id: "existing-rider",
+        isSuperAdmin: true,
+        isAdmin: true,
+        isApproved: true,
+        isVerified: true,
+      },
+    ]);
+    expect(storage.updatePasswordCalls).toBe(1);
+    const after = storage.users.get(DISP_EMAIL.toLowerCase())!;
+    expect(after.isSuperAdmin).toBe(true);
+    expect(after.isAdmin).toBe(true);
+    expect(after.isApproved).toBe(true);
+    expect(after.isVerified).toBe(true);
+    expect(after.password).not.toBe(priorHash);
+    expect(await bcrypt.compare(DISP_PASSWORD, after.password)).toBe(true);
+  });
+
+  it("SUPER_ADMIN_EMAIL absent returns 500 (guard not weakened)", async () => {
+    const local = memoryStorage();
+    const boot = await listenProductionSetupApp({
+      storage: local,
+      env: { SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN } as NodeJS.ProcessEnv,
+      hashRounds: 4,
     });
     try {
-      const b2 = `http://127.0.0.1:${(s2.address() as AddressInfo).port}`;
-      const boot = await fetch(`${b2}/ping`);
-      const csrf = cookieFrom(boot)!;
-      const res = await fetch(`${b2}/api/admin/setup-super-admin`, {
+      const csrfRes = await fetch(`${boot.base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${csrf}`,
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({ token: DISP_TOKEN, password: DISP_PASSWORD }),
+      });
+      expect(res.status).toBe(500);
+      expect((await res.json()).message).toMatch(/SUPER_ADMIN_EMAIL is not configured/);
+    } finally {
+      await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("malformed body refused 400", async () => {
+    const token = await csrfPair();
+    const res = await fetch(`${base}/api/admin/setup-super-admin`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `csrf_token=${token}`,
+        "X-CSRF-Token": token,
+      },
+      body: JSON.stringify({ token: DISP_TOKEN }),
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json()).message).toMatch(/Password is required|Required/i);
+  });
+
+  it("setup token env absent still 403 (guard not weakened)", async () => {
+    const boot = await listenProductionSetupApp({
+      storage: memoryStorage(),
+      env: { SUPER_ADMIN_EMAIL: DISP_EMAIL } as NodeJS.ProcessEnv,
+      hashRounds: 4,
+    });
+    try {
+      const csrfRes = await fetch(`${boot.base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -287,7 +448,207 @@ describe("POST /api/admin/setup-super-admin with CSRF + disposable seam", () => 
       expect(res.status).toBe(403);
       expect((await res.json()).message).toBe("Setup not available");
     } finally {
-      await new Promise<void>((resolve, reject) => s2.close((e) => (e ? reject(e) : resolve())));
+      await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
     }
+  });
+});
+
+describe("generalLimiter / authLimiter presence and behaviour at setup scope", () => {
+  it("authLimiter trips after failed POSTs to setup-super-admin", async () => {
+    const storage = memoryStorage();
+    const boot = await listenProductionSetupApp({
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      authMax: 3,
+      generalMax: 1000,
+    });
+    try {
+      const csrfRes = await fetch(`${boot.base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      const post = () =>
+        fetch(`${boot.base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+            "X-CSRF-Token": csrf,
+          },
+          body: JSON.stringify({ token: "wrong-token", password: DISP_PASSWORD }),
+        });
+      expect((await post()).status).toBe(403);
+      expect((await post()).status).toBe(403);
+      expect((await post()).status).toBe(403);
+      const limited = await post();
+      expect(limited.status).toBe(429);
+      expect((await limited.json()).message).toMatch(/Too many failed attempts/);
+    } finally {
+      await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("generalLimiter trips on /api when max is exhausted at checked scope", async () => {
+    const storage = memoryStorage();
+    const boot = await listenProductionSetupApp({
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      generalMax: 2,
+      authMax: 50,
+    });
+    try {
+      const csrfRes = await fetch(`${boot.base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      // GET /admin/setup is not under /api — generalLimiter only wraps /api.
+      const ok1 = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${csrf}`,
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+      });
+      expect(ok1.status).toBe(403);
+      const ok2 = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${csrf}`,
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+      });
+      expect(ok2.status).toBe(403);
+      const limited = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${csrf}`,
+          "X-CSRF-Token": csrf,
+        },
+        body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+      });
+      expect(limited.status).toBe(429);
+      expect((await limited.json()).message).toMatch(/Too many requests/);
+    } finally {
+      await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+});
+
+describe("WO11155 mutation guards (RED if CSRF/setup defect returns)", () => {
+  it("page-omits-csrf-header: setup HTML still sends X-CSRF-Token via getCsrfToken", () => {
+    const html = getAdminSetupPageHtml();
+    expect(html).toContain("'X-CSRF-Token': getCsrfToken() || ''");
+  });
+
+  it("exempt-setup-endpoint: setup-super-admin is not in csrfProtection isExempt paths", () => {
+    const csrfSrc = readFileSync(join(ROOT, "server/csrfProtection.ts"), "utf8");
+    expect(csrfSrc).not.toContain("/api/admin/setup-super-admin");
+  });
+
+  it("existing-super-admin-resets-password: already-exists path does not call updatePassword", async () => {
+    const storage = memoryStorage({
+      id: "sa",
+      email: DISP_EMAIL,
+      isSuperAdmin: true,
+      password: "keep",
+    });
+    let body: any;
+    await handleSetupSuperAdmin(
+      { body: { token: DISP_TOKEN, password: DISP_PASSWORD } } as any,
+      {
+        status(_code: number) {
+          return this;
+        },
+        json(payload: any) {
+          body = payload;
+        },
+      } as any,
+      {
+        storage,
+        env: {
+          SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+          SUPER_ADMIN_EMAIL: DISP_EMAIL,
+        } as NodeJS.ProcessEnv,
+        hashRounds: 4,
+      },
+    );
+    expect(body.message).toBe("Super Admin already exists");
+    expect(storage.updatePasswordCalls).toBe(0);
+    expect(storage.users.get(DISP_EMAIL.toLowerCase())?.password).toBe("keep");
+  });
+
+  it("hash rounds default remains 12 when deps.hashRounds omitted", async () => {
+    const setupSrc = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8");
+    expect(setupSrc).toContain("const hashRounds = deps.hashRounds ?? 12");
+    const storage = memoryStorage();
+    await handleSetupSuperAdmin(
+      { body: { token: DISP_TOKEN, password: DISP_PASSWORD } } as any,
+      { json() {}, status() { return this; } } as any,
+      {
+        storage,
+        env: {
+          SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+          SUPER_ADMIN_EMAIL: DISP_EMAIL,
+        } as NodeJS.ProcessEnv,
+        // hashRounds omitted → production default 12
+      },
+    );
+    const hash = String(storage.createUserCalls[0]?.password ?? "");
+    // bcrypt cost factor is the second $-delimited field ($2b$12$...)
+    const cost = hash.split("$")[2];
+    expect(cost).toBe("12");
+  });
+
+  it("creation-balance-not-1000: createUser still pins virtualCardBalance 1000.00", async () => {
+    const storage = memoryStorage();
+    await handleSetupSuperAdmin(
+      { body: { token: DISP_TOKEN, password: DISP_PASSWORD } } as any,
+      { json() {}, status() { return this; } } as any,
+      {
+        storage,
+        env: {
+          SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+          SUPER_ADMIN_EMAIL: DISP_EMAIL,
+        } as NodeJS.ProcessEnv,
+        hashRounds: 4,
+      },
+    );
+    expect(storage.createUserCalls[0]?.virtualCardBalance).toBe("1000.00");
+  });
+
+  it("accept-weak-password: weak password still refused before create", async () => {
+    const storage = memoryStorage();
+    let status = 0;
+    let body: any;
+    await handleSetupSuperAdmin(
+      { body: { token: DISP_TOKEN, password: WEAK_PASSWORD } } as any,
+      {
+        status(code: number) {
+          status = code;
+          return this;
+        },
+        json(payload: any) {
+          body = payload;
+        },
+      } as any,
+      {
+        storage,
+        env: {
+          SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+          SUPER_ADMIN_EMAIL: DISP_EMAIL,
+        } as NodeJS.ProcessEnv,
+        hashRounds: 4,
+      },
+    );
+    expect(status).toBe(400);
+    expect(body.message).toMatch(/Password must contain/);
+    expect(storage.createUserCalls).toHaveLength(0);
   });
 });
