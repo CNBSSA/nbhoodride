@@ -2,7 +2,7 @@ import { Session, check, section, FIXTURES, tinyPng } from "./harness.mjs";
 
 /**
  * WO #11159 — listed rental cars stay visible; booked for exact periods only.
- * Complements journey 30 overlap section with adjacent windows, cancelled
+ * Complements journey 30 overlap section with adjacent windows, declined
  * holds, assignment holds, and quote/book refusal unchanged.
  */
 export async function run({ base, db }) {
@@ -67,7 +67,7 @@ export async function run({ base, db }) {
     const beforeList = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(beforeFrom)}&to=${encodeURIComponent(beforeTo)}`);
     check("WO11159-4 before the hold is available", (beforeList.json ?? []).find((c) => c.id === carId)?.bookedForWindow === false);
 
-    section("Cancelled booking does not tag the car booked");
+    section("Declined booking does not tag the car booked");
     await db.query(`INSERT INTO rental_bookings (car_id, renter_id, starts_at, ends_at, days, daily_price, rental_total, deposit, miles_allowed, status, licence_number, licence_image_url)
       VALUES ($1,$2,$3,$4,1,'40.00','40.00','200.00',80,'declined','X2','/api/objects/db-upload/00000000-0000-4000-8000-0000000000b2')`,
     [carId, FIXTURES.driver.id, inDays(30), inDays(31)]);

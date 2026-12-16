@@ -81,7 +81,8 @@ export async function run({ base, db, server }) {
     const overlapCar = (overlapBrowse.json ?? []).find((c) => c.id === carId);
     check("the car stays listed for the public on the driver's assigned days, tagged booked", overlapBrowse.status === 200 && overlapCar?.bookedForWindow === true, JSON.stringify(overlapCar));
     const laterBrowse = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(22))}`);
-    check("and is available for the public outside that assignment window", (laterBrowse.json ?? []).find((c) => c.id === carId)?.bookedForWindow !== true, JSON.stringify(laterBrowse.json?.find((c) => c.id === carId)));
+    const laterCar = (laterBrowse.json ?? []).find((c) => c.id === carId);
+    check("and is available for the public outside that assignment window", !!laterCar && laterCar.bookedForWindow === false, JSON.stringify(laterCar));
 
     section("An assigned PG Ride car stands in for their own insurance and car");
     const approve = await admin.req("PATCH", `/api/admin/drivers/${user.id}`, { approvalStatus: "approved" });

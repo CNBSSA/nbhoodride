@@ -162,7 +162,7 @@ describe("WO11159 mutation guards (RED if browse defect returns)", () => {
     expect(row.bookedPeriods?.[0]).toEqual({ startsAt: "2026-12-10T10:00:00.000Z", endsAt: "2026-12-13T10:00:00.000Z" });
   });
 
-  it("remove-rentpage-booked-tag: overlapping periods are named for the browse window", () => {
+  it("remove-rentpage-booked-tag: browse window overlap still has period data (UI tag tested in RentCarBookedNotice.node.test.ts)", () => {
     const periods = rentalBookedPeriods([hold("2026-12-10T10:00:00.000Z", "2026-12-13T10:00:00.000Z")], now);
     const shown = bookedPeriodsOverlappingWindow(periods, {
       startsAt: "2026-12-11T10:00:00.000Z",
@@ -180,12 +180,11 @@ describe("WO11159 mutation guards (RED if browse defect returns)", () => {
     expect(rentalBookedPeriods(holds, now)).toHaveLength(1);
   });
 
-  it("hidden-or-unqualified: unqualified cars are not represented as listed browse rows", () => {
-    const bad = { ...qualifiedCar("mut-bad"), photos: ["/a"] } as RentalCar;
-    const row = publicListedCar(bad, [], undefined, now);
-    expect(row.id).toBe("mut-bad");
-    // listAvailableCars omits unqualified rows; publicListedCar alone does not filter — the entry path is listAvailableCars + qualificationProblems.
-    expect(row.photos?.length).toBe(1);
+  it("hidden-or-unqualified: listAvailableCars omits unqualified listed cars", async () => {
+    mockWhere.mockReset();
+    mockWhere.mockResolvedValueOnce([{ ...qualifiedCar("mut-bad"), photos: ["/a"] }]);
+    const rows = await listAvailableCars(undefined, now);
+    expect(rows).toHaveLength(0);
   });
 });
 
