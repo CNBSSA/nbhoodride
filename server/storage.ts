@@ -1,4 +1,5 @@
 import { normalizeBadges } from "@shared/driverBadges";
+import { DEFAULT_PLATFORM_RATES } from "@shared/platformRates";
 import {
   users,
   driverProfiles,
@@ -3440,9 +3441,8 @@ export class DatabaseStorage implements IStorage {
   // one price app-wide; drivers do not set their own). Reads the admin-set
   // platform_rate_card row, falling back to sensible defaults if it's unset.
   async getPlatformRates() {
-    const SUGGESTED = { minimumFare: 7.65, baseFare: 4.00, perMinuteRate: 0.29, perMileRate: 0.90, surgeAdjustment: 0, xlMultiplier: 1.5, suvMultiplier: 1.8 };
     const [card] = await db.select().from(platformRateCard).limit(1);
-    if (!card) return SUGGESTED;
+    if (!card) return DEFAULT_PLATFORM_RATES;
     return {
       minimumFare: parseFloat(card.minimumFare || "7.65"),
       baseFare: parseFloat(card.baseFare || "4.00"),
