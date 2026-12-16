@@ -57,7 +57,7 @@ export async function run({ base, db }) {
       check(`${label}: operator approves the driver`, approved.status === 200, JSON.stringify(approved.json?.message ?? approved.status));
       // No rental_renters row: the defect was forcing a re-upload because me/save only read that table.
       await db.query("DELETE FROM rental_renters WHERE user_id=$1", [u.id]);
-      return { session: s, id: u.id, email, licence };
+      return { session: s, id: u.id, email, licence, licenceNumber: licNo };
     }
     return { session: s, id: u.id, email };
   };
@@ -113,7 +113,17 @@ export async function run({ base, db }) {
     check("signed-out cannot call /api/rent/me", (await signedOut.req("GET", "/api/rent/me")).status === 401);
 
     section("Hard refusals: age / tenure / expiry / driving record still apply");
-    await approved.session.req("POST", `/api/rent/bookings/${booked.json?.id}/cancel`, {});
+    // Source: POST /api/rent/bookings/:id/cancel → renterView(cancelRental) — 200 + status cancelled
+    // while still requested/confirmed (RENTER_MAY_CANCEL). Do not substitute confirm labels.
+    const cancelledRequested = await approved.session.req("POST", `/api/rent/bookings/${booked.json?.id}/cancel`, {});
+    check(
+      "renter cancel POST of requested booking returns 200 with cancelled shape",
+      cancelledRequested.status === 200
+        && cancelledRequested.json?.id === booked.json?.id
+        && cancelledRequested.json?.status === "cancelled"
+        && cancelledRequested.json?.paymentStatus === "none",
+      JSON.stringify({ status: cancelledRequested.status, body: cancelledRequested.json }),
+    );
     const young = await approved.session.req("POST", "/api/rent/bookings", {
       carId, startsAt: from, endsAt: to,
       dateOfBirth: yearsAgo(20), licenceIssuedOn: yearsAgo(5), licenceExpiresOn: "2035-06-01",
@@ -134,9 +144,39 @@ export async function run({ base, db }) {
       dateOfBirth: yearsAgo(35), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-06-01",
     });
     check("valid facts accepted again", okAsk.status === 200, JSON.stringify(okAsk.json?.message ?? okAsk.json?.status));
+    // Source: GET /api/admin/rental/renters → listRentersToCheck() shape
+    // { standard, validDays, renters:[{ userId, licenceNumber, licenceImageUrl, recordStatus, needsCheck, ... }] }.
+    // After saveRenterFacts the specimen is pending with a requested booking → needsCheck true.
+    const rentersList = await admin.req("GET", "/api/admin/rental/renters");
+    const renterRow = (rentersList.json?.renters ?? []).find((r) => r.userId === approved.id);
+    check(
+      "admin renters list contains the specimen pending driving-record check",
+      rentersList.status === 200
+        && typeof rentersList.json?.standard === "string"
+        && /DUI/.test(rentersList.json?.standard ?? "")
+        && Array.isArray(rentersList.json?.renters)
+        && renterRow?.userId === approved.id
+        && renterRow?.licenceNumber === approved.licenceNumber
+        && renterRow?.licenceImageUrl === approved.licence
+        && renterRow?.recordStatus === "pending"
+        && renterRow?.needsCheck === true,
+      JSON.stringify({ status: rentersList.status, standard: rentersList.json?.standard, row: renterRow }),
+    );
     const earlyConfirm = await admin.req("POST", `/api/admin/rental/bookings/${okAsk.json?.id}/confirm`);
     check("confirm without driving-record clearance refused", earlyConfirm.status === 409 && /driving record/i.test(earlyConfirm.json?.message ?? ""), `${earlyConfirm.status} ${earlyConfirm.json?.message}`);
-    await admin.req("POST", `/api/admin/rental/renters/${approved.id}/record`, { result: "cleared" });
+    // Source: POST /api/admin/rental/renters/:userId/record → recordDrivingRecord() returns the
+    // rental_renters row (userId, recordStatus, recordCheckedAt, …). Exact status/shape — not confirm.
+    const recordCleared = await admin.req("POST", `/api/admin/rental/renters/${approved.id}/record`, { result: "cleared" });
+    check(
+      "admin driving-record POST clears the specimen",
+      recordCleared.status === 200
+        && recordCleared.json?.userId === approved.id
+        && recordCleared.json?.recordStatus === "cleared"
+        && !!recordCleared.json?.recordCheckedAt
+        && recordCleared.json?.licenceImageUrl === approved.licence
+        && recordCleared.json?.licenceNumber === approved.licenceNumber,
+      JSON.stringify({ status: recordCleared.status, body: recordCleared.json }),
+    );
     const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${okAsk.json?.id}/confirm`);
     check("after clearance, confirm works", confirmed.status === 200 && confirmed.json?.status === "confirmed", `${confirmed.status} ${confirmed.json?.message}`);
     check("confirmed specimen still pins $80.00 / $250.00 / $0.00 young fee", confirmed.json?.rentalTotal === "80.00" && confirmed.json?.deposit === "250.00" && confirmed.json?.youngRenterFee === "0.00", JSON.stringify({ rentalTotal: confirmed.json?.rentalTotal, deposit: confirmed.json?.deposit, youngRenterFee: confirmed.json?.youngRenterFee }));
