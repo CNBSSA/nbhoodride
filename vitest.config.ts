@@ -26,8 +26,8 @@ import path from "path";
 //   stripeLoader.node.test.ts — a failed download is reported in words and the next call really retries
 //
 // FULL suite reconciliation (cure 4 → cure 5 @ wo-11159): 697 tests / 100 files
-//   +3 drivers.fleet-holding tests +2 routes.rent-cars tests −2 deleted cars.listing duplicate tests = 700 tests;
-//   +1 file (drivers.fleet-holding.test.ts, routes.rent-cars.test.ts; −cars.listing.test.ts) = 101 files.
+//   +3 drivers.fleet-holding tests +2 routes.rent-cars tests −2 duplicate tests removed from cars.listing.test.ts = 700 tests;
+//   +1 file routes.rent-cars.test.ts (sole added test file in cure 5); drivers.fleet-holding.test.ts and cars.listing.test.ts modified (cars.listing.test.ts not deleted) = 101 files.
 export default defineConfig({
   plugins: [
     {
