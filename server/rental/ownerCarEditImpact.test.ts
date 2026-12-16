@@ -1,7 +1,7 @@
 /**
- * WO #11157 impact map — one named regression check per embedder (verdict
- * 7756327070). Integration behaviour lives in journey 59; these pin pure rules
- * and wiring that every door shares. No production data is written.
+ * WO #11157 impact map — one named regression check per embedder (funnel #836
+ * verdict 7756767387). Integration behaviour lives in journey 59; these pin pure
+ * rules and wiring that every door shares. No production data is written.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -54,6 +54,16 @@ describe("impact: createFleetCar (cars.ts)", () => {
   });
 });
 
+describe("impact: carFields (cars.ts)", () => {
+  it("carFields verifies store paths and money fields", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/export async function carFields/);
+    expect(src).toMatch(/verifiedStorePath/);
+    expect(src).toMatch(/depositProblem/);
+    expect(src).toMatch(/what: "car photo"/);
+  });
+});
+
 describe("impact: updateCar (cars.ts)", () => {
   it("updateCar scopes private edits with opts.ownerId and blocks collected reviewed-field changes", () => {
     const src = read("server/rental/cars.ts");
@@ -78,6 +88,22 @@ describe("impact: updateOwnerCar (owners.ts)", () => {
     expect(src).toMatch(/export async function updateOwnerCar/);
     expect(src).toMatch(/updateCar\(carId, body, ownerId, \{ ownerId \}\)/);
     expect(src).toMatch(/body\?\.status === "listed" && !\(await getOwnerPayout/);
+  });
+});
+
+describe("impact: listAllCars (cars.ts)", () => {
+  it("listAllCars attaches qualificationProblems for admin", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/export async function listAllCars/);
+    expect(src).toMatch(/problems: qualificationProblems/);
+  });
+});
+
+describe("impact: getListedCar (cars.ts)", () => {
+  it("getListedCar refuses hidden or unqualified cars", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/export async function getListedCar/);
+    expect(src).toMatch(/qualificationProblems\(car, now\)\.length/);
   });
 });
 
@@ -107,10 +133,41 @@ describe("impact: PATCH /api/rent/my-cars/:id (routes.ts → updateOwnerCar)", (
   });
 });
 
+describe("impact: GET /api/admin/rental/cars (routes.ts → listAllCars)", () => {
+  it("admin list door calls listAllCars", () => {
+    const src = read("server/rental/routes.ts");
+    expect(src).toMatch(/app\.get\("\/api\/admin\/rental\/cars"/);
+    expect(src).toMatch(/listAllCars\(\)/);
+  });
+});
+
+describe("impact: PATCH /api/admin/rental/cars/:id (routes.ts → updateFleetCar)", () => {
+  it("admin PATCH fleet car calls updateFleetCar", () => {
+    const src = read("server/rental/routes.ts");
+    expect(src).toMatch(/app\.patch\("\/api\/admin\/rental\/cars\/:id"/);
+    expect(src).toMatch(/updateFleetCar\(String\(req\.params\.id\), req\.body/);
+  });
+});
+
 describe("impact: POST /api/admin/rental/cars/:id/review (reviewOwnerCar)", () => {
   it("admin review route calls reviewOwnerCar for private cars", () => {
     const src = read("server/rental/routes.ts");
     expect(src).toMatch(/reviewOwnerCar\(String\(req\.params\.id\)/);
+  });
+});
+
+describe("impact: bookings neighbour (bookings.ts → getListedCar)", () => {
+  it("booking flow loads cars through getListedCar", () => {
+    const src = read("server/rental/bookings.ts");
+    expect(src).toMatch(/getListedCar\(carId, now\)/);
+  });
+});
+
+describe("impact: listAvailableCars (cars.ts)", () => {
+  it("listAvailableCars still gates on qualificationProblems", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/export async function listAvailableCars/);
+    expect(src).toMatch(/qualificationProblems\(car, now\)\.length\)/);
   });
 });
 
@@ -123,16 +180,47 @@ describe("impact: RentPage / MyCars", () => {
   });
 });
 
-describe("impact: OwnerCarForm / PhotoPicker / DocUpload / pick-up (MyCars.tsx)", () => {
+describe("impact: OwnerCarForm (MyCars.tsx)", () => {
   it("OwnerCarForm PATCH save and prefilled state live in MyCars", () => {
     const src = read("client/src/components/rental/MyCars.tsx");
     expect(src).toMatch(/function OwnerCarForm/);
     expect(src).toMatch(/PATCH.*\/api\/rent\/my-cars\/\$\{car\.id\}/);
     expect(src).toMatch(/dateFieldValue/);
-    expect(src).toMatch(/PhotoPicker/);
-    expect(src).toMatch(/function DocUpload/);
-    expect(src).toMatch(/AddressAutocomplete/);
     expect(src).toMatch(/form-owner-car-edit-\$\{car/);
+  });
+});
+
+describe("impact: PhotoPicker (MyCars.tsx)", () => {
+  it("PhotoPicker is shared from RentalPanel", () => {
+    const my = read("client/src/components/rental/MyCars.tsx");
+    const panel = read("client/src/components/admin/RentalPanel.tsx");
+    expect(my).toMatch(/PhotoPicker/);
+    expect(panel).toMatch(/export function PhotoPicker/);
+  });
+});
+
+describe("impact: DocUpload (MyCars.tsx)", () => {
+  it("DocUpload wraps ObjectUploader for owner papers", () => {
+    const src = read("client/src/components/rental/MyCars.tsx");
+    expect(src).toMatch(/function DocUpload/);
+    expect(src).toMatch(/button-owner-doc-registration/);
+  });
+});
+
+describe("impact: pick-up field (MyCars.tsx)", () => {
+  it("pick-up uses AddressAutocomplete", () => {
+    const src = read("client/src/components/rental/MyCars.tsx");
+    expect(src).toMatch(/AddressAutocomplete/);
+    expect(src).toMatch(/input-owner-pickup/);
+  });
+});
+
+describe("impact: owner form fee labels (MyCars.tsx)", () => {
+  it("deposit label is separate from per-mile and per-late-hour labels", () => {
+    const src = read("client/src/components/rental/MyCars.tsx");
+    expect(src).toMatch(/field\("deposit", "Deposit \(\$100 to \$1,000; blank = \$250\)"/);
+    expect(src).toMatch(/field\("extraMileFee", "Per extra mile \(\$\)"/);
+    expect(src).toMatch(/field\("lateHourFee", "Per late hour \(\$\)"/);
   });
 });
 
@@ -146,19 +234,9 @@ describe("impact: button registers (shipped-buttons + audit baseline)", () => {
 });
 
 describe("impact: fleet/admin RentalPanel neighbour", () => {
-  it("MyCars reuses RentalPanel PhotoPicker without duplicating upload rules", () => {
+  it("MyCars imports PhotoPicker from RentalPanel", () => {
     const my = read("client/src/components/rental/MyCars.tsx");
-    const panel = read("client/src/components/admin/RentalPanel.tsx");
     expect(my).toMatch(/from "@\/components\/admin\/RentalPanel"/);
-    expect(panel).toMatch(/export function PhotoPicker/);
-  });
-});
-
-describe("impact: listing / public booking neighbours", () => {
-  it("listAvailableCars still gates on qualificationProblems", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function listAvailableCars/);
-    expect(src).toMatch(/qualificationProblems\(car, now\)\.length\)/);
   });
 });
 
