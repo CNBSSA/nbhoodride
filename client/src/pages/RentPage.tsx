@@ -96,7 +96,7 @@ export default function RentPage() {
   );
 }
 
-function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: string; to: string; setFrom: (v: string) => void; setTo: (v: string) => void; signedIn: boolean; onBooked: () => void }) {
+export function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: string; to: string; setFrom: (v: string) => void; setTo: (v: string) => void; signedIn: boolean; onBooked: () => void }) {
   const fromIso = from ? new Date(from).toISOString() : "";
   const toIso = to ? new Date(to).toISOString() : "";
   const { data: cars, isLoading } = useQuery<PublicCar[]>({

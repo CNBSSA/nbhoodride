@@ -162,14 +162,11 @@ describe("WO11159 mutation guards (RED if browse defect returns)", () => {
     expect(row.bookedPeriods?.[0]).toEqual({ startsAt: "2026-12-10T10:00:00.000Z", endsAt: "2026-12-13T10:00:00.000Z" });
   });
 
-  it("remove-rentpage-booked-tag: browse window overlap still has period data (UI tag tested in RentCarBookedNotice.node.test.ts)", () => {
-    const periods = rentalBookedPeriods([hold("2026-12-10T10:00:00.000Z", "2026-12-13T10:00:00.000Z")], now);
-    const shown = bookedPeriodsOverlappingWindow(periods, {
-      startsAt: "2026-12-11T10:00:00.000Z",
-      endsAt: "2026-12-12T10:00:00.000Z",
-    });
-    expect(shown).toHaveLength(1);
-    expect(shown[0].startsAt).toBe("2026-12-10T10:00:00.000Z");
+  it("bookedForWindow-false-on-overlap-window: overlapping browse must not report available (bookedForWindow true)", () => {
+    const holds = [hold("2026-12-10T10:00:00.000Z", "2026-12-13T10:00:00.000Z")];
+    const window = { startsAt: new Date("2026-12-11T10:00:00.000Z"), endsAt: new Date("2026-12-12T10:00:00.000Z") };
+    expect(publicListedCar(qualifiedCar("mut-overlap-false"), holds, window, now).bookedForWindow).toBe(true);
+    expect(rentalBookedForWindow(holds, window)).toBe(true);
   });
 
   it("historical-period-leaked: past stays stay out of bookedPeriods", () => {
@@ -183,6 +180,13 @@ describe("WO11159 mutation guards (RED if browse defect returns)", () => {
   it("hidden-or-unqualified: listAvailableCars omits unqualified listed cars", async () => {
     mockWhere.mockReset();
     mockWhere.mockResolvedValueOnce([{ ...qualifiedCar("mut-bad"), photos: ["/a"] }]);
+    const rows = await listAvailableCars(undefined, now);
+    expect(rows).toHaveLength(0);
+  });
+
+  it("hidden-status-listed: listAvailableCars omits hidden cars even if the row query returns them", async () => {
+    mockWhere.mockReset();
+    mockWhere.mockResolvedValueOnce([{ ...qualifiedCar("mut-hidden"), status: "hidden" }]);
     const rows = await listAvailableCars(undefined, now);
     expect(rows).toHaveLength(0);
   });

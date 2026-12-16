@@ -232,6 +232,7 @@ export async function listAvailableCars(window?: { startsAt: Date; endsAt: Date 
   const cars = await db.select().from(rentalCars).where(eq(rentalCars.status, "listed"));
   const out = [];
   for (const car of cars) {
+    if (car.status !== "listed") continue;
     if (qualificationProblems(car, now).length) continue;
     const held = await holdingBookings(car.id);
     out.push(publicListedCar(car, held, window, now));

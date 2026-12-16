@@ -1,4 +1,5 @@
 import { defineConfig } from "vitest/config";
+import * as esbuild from "esbuild";
 import path from "path";
 
 // Minimal Vitest config — AH-064 seed.
@@ -16,6 +17,17 @@ import path from "path";
 // tests that touch window/sessionStorage (client/src/lib/pwaInstall.test.ts)
 // wait for a jsdom environment.
 export default defineConfig({
+  plugins: [
+    {
+      name: "esbuild-tsx",
+      enforce: "pre",
+      async transform(code, id) {
+        if (!id.endsWith(".tsx")) return;
+        const result = await esbuild.transform(code, { loader: "tsx", jsx: "automatic", format: "esm" });
+        return { code: result.code, map: result.map };
+      },
+    },
+  ],
   test: {
     environment: "node",
     include: ["server/**/*.test.ts", "shared/**/*.test.ts", "client/src/**/*.node.test.ts", "scripts/**/*.test.mjs"],
