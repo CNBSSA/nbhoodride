@@ -195,6 +195,23 @@ export function rentalsOverlap(a: { startsAt: Date | string; endsAt: Date | stri
   return new Date(a.startsAt).getTime() < new Date(b.endsAt).getTime() && new Date(b.startsAt).getTime() < new Date(a.endsAt).getTime();
 }
 
+export type PublicBookedPeriod = { startsAt: string; endsAt: string };
+
+/** Holding stays as public browse periods — dates only, never booking or assignment ids. */
+export function rentalBookedPeriods(holds: Array<{ startsAt: Date | string; endsAt: Date | string }>): PublicBookedPeriod[] {
+  return holds.map((h) => ({
+    startsAt: new Date(h.startsAt).toISOString(),
+    endsAt: new Date(h.endsAt).toISOString(),
+  }));
+}
+
+export function rentalBookedForWindow(
+  holds: Array<{ startsAt: Date | string; endsAt: Date | string }>,
+  window: { startsAt: Date | string; endsAt: Date | string },
+): boolean {
+  return holds.some((h) => rentalsOverlap(h, window));
+}
+
 // ── Return and settlement ────────────────────────────────────────────────────
 
 export interface ReturnInput {

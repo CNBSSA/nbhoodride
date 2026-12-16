@@ -5,7 +5,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
 import { driverCarAssignments, rentalBookings, rentalCars, storedObjects, users, vehicles, type RentalCar } from "@shared/schema";
-import { ASSIGNMENT_HOLDS_THE_CAR, DEPOSIT_DEFAULT, HOLDS_THE_CAR, REVIEWED_FIELDS, depositProblem, qualificationProblems, rentalsOverlap } from "@shared/rental";
+import { ASSIGNMENT_HOLDS_THE_CAR, DEPOSIT_DEFAULT, HOLDS_THE_CAR, REVIEWED_FIELDS, depositProblem, qualificationProblems, rentalBookedForWindow, rentalBookedPeriods } from "@shared/rental";
 import { VEHICLE_TYPES } from "@shared/vehicleTypes";
 
 export class RentalError extends Error {
@@ -198,6 +198,18 @@ export function publicCar(car: RentalCar) {
   };
 }
 
+/** Listed-car browse payload: public car fields plus holding periods (dates only, no ids). */
+export function publicListedCar(
+  car: RentalCar,
+  holds: Array<{ startsAt: Date; endsAt: Date }>,
+  window?: { startsAt: Date; endsAt: Date },
+) {
+  const bookedPeriods = rentalBookedPeriods(holds);
+  const base = { ...publicCar(car), bookedPeriods };
+  if (!window) return base;
+  return { ...base, bookedForWindow: rentalBookedForWindow(holds, window) };
+}
+
 
 /**
  * Everything that holds a car, for overlap checks: public rentals that are
@@ -214,17 +226,14 @@ export async function holdingBookings(carId: string, executor: any = db): Promis
   return [...rentals, ...assigned];
 }
 
-/** Listed, still-qualified cars; with dates, only those free for the whole stay. */
+/** Listed, still-qualified cars for browse; each carries booked periods, not hidden when booked. */
 export async function listAvailableCars(window?: { startsAt: Date; endsAt: Date }, now: Date = new Date()) {
   const cars = await db.select().from(rentalCars).where(eq(rentalCars.status, "listed"));
   const out = [];
   for (const car of cars) {
     if (qualificationProblems(car, now).length) continue;
-    if (window) {
-      const held = await holdingBookings(car.id);
-      if (held.some((b: any) => rentalsOverlap(b, window))) continue;
-    }
-    out.push(publicCar(car));
+    const held = await holdingBookings(car.id);
+    out.push(publicListedCar(car, held, window));
   }
   return out;
 }
