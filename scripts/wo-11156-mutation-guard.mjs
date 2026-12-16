@@ -42,38 +42,46 @@ function runVitest(args) {
   }
 }
 
+/** Canonical vitest failure titles (full path › name), unellipsized, deduped. */
 function vitestFailLabels(out) {
   const labels = [];
   for (const line of out.split("\n")) {
-    const m = line.match(/^\s*(?:FAIL|×)\s+(.+?)\s+\d/m) || line.match(/FAIL\s+(.+?)\s+›/);
-    if (m) labels.push(m[1].trim());
-    if (/^\s*FAIL\s+/.test(line)) labels.push(line.replace(/^\s*FAIL\s+/, "").trim());
+    const fail = line.match(/^\s*FAIL\s+(.+)$/);
+    if (fail) labels.push(fail[1].trim());
   }
-  // Vitest 4: "× shared/rental.test.ts > ... > test name"
-  for (const line of out.split("\n")) {
-    const x = line.match(/^\s*×\s+(.+)$/);
-    if (x) labels.push(x[1].trim());
-  }
-  const uniq = [...new Set(labels.filter(Boolean))];
-  return uniq;
+  return [...new Set(labels.filter(Boolean))];
 }
 
 function vitestPassedCount(out) {
-  const m = out.match(/Tests\s+(\d+)\s+passed/);
+  const m = out.match(/Tests\s+(\d+)\s+passed\b/);
   return m ? Number(m[1]) : 0;
 }
 
+/** Failed-test count from the vitest summary line only — never the passed count. */
 function vitestFailedCount(out) {
-  const m = out.match(/Tests\s+\d+\s+failed\s*\|\s*(\d+)\s+passed/) || out.match(/(\d+)\s+failed/);
-  if (m) return Number(m[1]);
-  return out.includes("FAIL") || out.includes("×") ? 1 : 0;
+  const summary = out.match(/^\s*Tests\s+(\d+)\s+failed\b/m);
+  if (summary) return Number(summary[1]);
+  const files = out.match(/^\s*Test Files\s+(\d+)\s+failed\b/m);
+  if (files && Number(files[1]) > 0) return 1;
+  return 0;
 }
 
 function assertMutationApplied(check, label) {
   if (!check()) throw new Error(`mutation not applied: ${label}`);
 }
 
-/** @type {Array<{ label: string; apply: () => void; assertApplied: () => void; npmArgs: string }>} */
+function assertExpectedFailures({ failN, failLabels, expectedFailCount, expectedFailLabels, label }) {
+  if (failN !== expectedFailCount) {
+    throw new Error(`expected ${expectedFailCount} failed test(s), parsed ${failN}`);
+  }
+  for (const exp of expectedFailLabels) {
+    if (!failLabels.includes(exp)) {
+      throw new Error(`missing FAIL label: ${exp}`);
+    }
+  }
+}
+
+/** @type {Array<{ label: string; apply: () => void; assertApplied: () => void; npmArgs: string; expectedFailCount: number; expectedFailLabels: string[] }>} */
 const cases = [
   {
     label: "FAIL WO11156 helper MIN_PHOTOS lowered to 3",
@@ -82,6 +90,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => readFileSync(RENTAL, "utf8").includes("MIN_PHOTOS = 3"), "MIN_PHOTOS = 3"),
     npmArgs: 'shared/rental.test.ts -t "simulated threshold"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "shared/rental.test.ts > privateOwnerSendToCheckProblems (WO #11156) > simulated threshold: three photos would pass only if MIN_PHOTOS were 3",
+    ],
   },
   {
     label: "FAIL WO11156 helper registration paper check removed",
@@ -93,6 +105,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => !readFileSync(RENTAL, "utf8").includes('["registration card", input.registrationDocUrl]'), "registration line gone"),
     npmArgs: 'shared/rental.test.ts -t "WO11156 registration card missing alone"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "shared/rental.test.ts > privateOwnerSendToCheckProblems (WO #11156) > WO11156 registration card missing alone",
+    ],
   },
   {
     label: "FAIL WO11156 helper insurance paper check removed",
@@ -104,6 +120,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => !readFileSync(RENTAL, "utf8").includes('["insurance card", input.insuranceDocUrl]'), "insurance line gone"),
     npmArgs: 'shared/rental.test.ts -t "WO11156 insurance card is missing when omitted alone"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "shared/rental.test.ts > privateOwnerSendToCheckProblems (WO #11156) > WO11156 insurance card is missing when omitted alone",
+    ],
   },
   {
     label: "FAIL WO11156 helper inspection paper check removed",
@@ -115,6 +135,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => !readFileSync(RENTAL, "utf8").includes('["inspection certificate", input.inspectionDocUrl]'), "inspection line gone"),
     npmArgs: 'shared/rental.test.ts -t "WO11156 inspection certificate missing alone"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "shared/rental.test.ts > privateOwnerSendToCheckProblems (WO #11156) > WO11156 inspection certificate missing alone",
+    ],
   },
   {
     label: "FAIL WO11156 helper ownership paper check removed",
@@ -126,6 +150,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => !readFileSync(RENTAL, "utf8").includes("proof of ownership or the owner's permission"), "ownership line gone"),
     npmArgs: 'shared/rental.test.ts -t "WO11156 proof of ownership"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "shared/rental.test.ts > privateOwnerSendToCheckProblems (WO #11156) > WO11156 proof of ownership or the owner's permission is missing alone",
+    ],
   },
   {
     label: "FAIL WO11156 server createOwnerCar gate removed",
@@ -141,6 +169,10 @@ const cases = [
     },
     assertApplied: () => assertMutationApplied(() => readFileSync(OWNERS, "utf8").includes("gate removed for mutation guard"), "createOwnerCar gate comment"),
     npmArgs: 'server/rental/createOwnerCar.test.ts -t "bare submit is refused"',
+    expectedFailCount: 1,
+    expectedFailLabels: [
+      "server/rental/createOwnerCar.test.ts > createOwnerCar (WO #11156) > repro: bare submit is refused with every missing photo and paper named",
+    ],
   },
 ];
 
@@ -163,14 +195,30 @@ try {
     const failLabels = vitestFailLabels(red.out);
     if (red.code === 0 || failN === 0) {
       failures += 1;
-      console.log(`  ❌ ${c.label} — vitest unexpectedly passed (exit ${red.code})`);
+      console.log(`  ❌ ${c.label} — vitest unexpectedly passed (exit ${red.code}, failed count ${failN})`);
       console.log(red.out.slice(-1200));
+      continue;
+    }
+    try {
+      assertExpectedFailures({
+        failN,
+        failLabels,
+        expectedFailCount: c.expectedFailCount,
+        expectedFailLabels: c.expectedFailLabels,
+        label: c.label,
+      });
+    } catch (e) {
+      failures += 1;
+      console.log(`  ❌ ${c.label} — ${e.message}`);
+      console.log(`     cmd: npm test -- --run ${c.npmArgs}`);
+      console.log(`     exit: ${red.code} · failed cases: ${failN}`);
+      for (const lab of failLabels) console.log(`     vitest FAIL: ${lab}`);
       continue;
     }
     console.log(`  ✅ ${c.label}`);
     console.log(`     cmd: npm test -- --run ${c.npmArgs}`);
     console.log(`     exit: ${red.code} · failed cases: ${failN}`);
-    for (const lab of failLabels) console.log(`     vitest FAIL: ${lab}`);
+    for (const lab of c.expectedFailLabels) console.log(`     vitest FAIL: ${lab}`);
 
     restoreAll();
     const green = runVitest(c.npmArgs);

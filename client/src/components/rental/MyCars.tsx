@@ -132,11 +132,24 @@ function PayoutForm({ current, onSaved }: { current: { payoutMethod: string; pay
   );
 }
 
-function OwnerCarForm({ onDone }: { onDone: () => void }) {
+const defaultOwnerCarFields = {
+  make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "",
+  dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15",
+  inspectionExpires: "", registrationExpires: "", insuranceExpires: "",
+};
+
+/** Optional initial slice for vitest render of OwnerCarForm (WO #11156); app routes never pass this. */
+export type OwnerCarFormTestState = {
+  fields?: Partial<typeof defaultOwnerCarFields>;
+  docs?: Partial<{ registrationDocUrl: string; insuranceDocUrl: string; inspectionDocUrl: string; ownershipDocUrl: string }>;
+  photos?: string[];
+};
+
+export function OwnerCarForm({ onDone, testState }: { onDone: () => void; testState?: OwnerCarFormTestState }) {
   const { toast } = useToast();
-  const [f, setF] = useState({ make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", inspectionExpires: "", registrationExpires: "", insuranceExpires: "" });
-  const [docs, setDocs] = useState({ registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "" });
-  const [photos, setPhotos] = useState<string[]>([]);
+  const [f, setF] = useState({ ...defaultOwnerCarFields, ...testState?.fields });
+  const [docs, setDocs] = useState({ registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "", ...testState?.docs });
+  const [photos, setPhotos] = useState<string[]>(testState?.photos ?? []);
   const [address, setAddress] = useState("");
   const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(null);
   const save = useMutation({
