@@ -1,6 +1,6 @@
 /**
- * WO #11101 cure 6 — disposable mutation REDs (local only; restores every file in finally).
- * Prints per-mutation commands, digests, vitest counts, FAIL titles, and CI fence.
+ * WO #11101 cure 8 — disposable mutation REDs (local only; restores every file in finally).
+ * Prints per-mutation commands, digests, vitest counts, FAIL titles, restore counts, and CI fence.
  */
 import { createHash } from "node:crypto";
 import { execSync } from "node:child_process";
@@ -64,6 +64,51 @@ function lineOf(src, needle) {
   return idx >= 0 ? idx + 1 : null;
 }
 
+function parseVitestCounts(out) {
+  const files =
+    out.match(/Test Files\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
+    out.match(/Test Files\s+(\d+) passed\s+\((\d+)\)/);
+  const tests =
+    out.match(/Tests\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
+    out.match(/Tests\s+(\d+) passed\s+\((\d+)\)/);
+  const skipped = out.match(/(\d+) skipped/);
+  let filesFailed = 0;
+  let filesPassed = 0;
+  let filesTotal = 0;
+  let testsFailed = 0;
+  let testsPassed = 0;
+  let testsTotal = 0;
+  if (files) {
+    if (files.length === 4) {
+      filesFailed = Number(files[1]);
+      filesPassed = Number(files[2]);
+      filesTotal = Number(files[3]);
+    } else {
+      filesPassed = Number(files[1]);
+      filesTotal = Number(files[2]);
+    }
+  }
+  if (tests) {
+    if (tests.length === 4) {
+      testsFailed = Number(tests[1]);
+      testsPassed = Number(tests[2]);
+      testsTotal = Number(tests[3]);
+    } else {
+      testsPassed = Number(tests[1]);
+      testsTotal = Number(tests[2]);
+    }
+  }
+  return {
+    filesFailed,
+    filesPassed,
+    filesTotal,
+    testsFailed,
+    testsPassed,
+    testsTotal,
+    skipped: skipped ? Number(skipped[1]) : 0,
+  };
+}
+
 function runVitest(label) {
   const cmd = `npm test -- ${VITEST_GLOB}`;
   let out = "";
@@ -74,13 +119,7 @@ function runVitest(label) {
     exit = e.status ?? 1;
     out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
   }
-  const files =
-    out.match(/Test Files\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
-    out.match(/Test Files\s+(\d+) passed\s+\((\d+)\)/);
-  const tests =
-    out.match(/Tests\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
-    out.match(/Tests\s+(\d+) passed\s+\((\d+)\)/);
-  const skipped = out.match(/(\d+) skipped/);
+  const counts = parseVitestCounts(out);
   let failedTitles = [...out.matchAll(/FAIL\s+[^\n]+›\s+(.+)/g)].map((m) => m[1].trim());
   if (failedTitles.length === 0) {
     failedTitles = [...out.matchAll(/^\s+×\s+(.+?)\s+\d+ms$/gm)].map((m) => m[1].trim());
@@ -89,25 +128,17 @@ function runVitest(label) {
   console.log(`\n=== vitest run: ${label} ===`);
   console.log(`command: ${cmd}`);
   console.log(`exit: ${exit}`);
-  if (files) {
-    if (files.length === 4) {
-      console.log(`test files: ${files[1]} failed, ${files[2]} passed, ${files[3]} total`);
-    } else {
-      console.log(`test files: 0 failed, ${files[1]} passed, ${files[2]} total`);
-    }
-  }
-  if (tests) {
-    if (tests.length === 4) {
-      console.log(`tests: ${tests[1]} failed, ${tests[2]} passed, ${tests[3]} total`);
-    } else {
-      console.log(`tests: 0 failed, ${tests[1]} passed, ${tests[2]} total`);
-    }
-  }
-  console.log(`skipped: ${skipped ? skipped[1] : "0"}`);
+  console.log(
+    `test files: ${counts.filesFailed} failed, ${counts.filesPassed} passed, ${counts.filesTotal} total`,
+  );
+  console.log(
+    `tests: ${counts.testsFailed} failed, ${counts.testsPassed} passed, ${counts.testsTotal} total`,
+  );
+  console.log(`skipped: ${counts.skipped}`);
   console.log(`output digest sha256: ${fullDigest}`);
   console.log(`failed test titles (${failedTitles.length}):`);
   for (const t of failedTitles) console.log(`  - ${t}`);
-  return { exit, failedTitles, digest: fullDigest, out, cmd };
+  return { exit, failedTitles, digest: fullDigest, out, cmd, counts };
 }
 
 console.log("=== CI fence (local runner; none of the below executed in this script) ===");
@@ -120,7 +151,7 @@ const mutations = [
   {
     id: "(a) unavailable publishes default XL multiplier",
     path: "server/publicPages.ts",
-    lineNeedle: "VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE",
+    lineNeedle: ": esc(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE);",
     apply(src) {
       return src.replace(
         "esc(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE)",
@@ -289,6 +320,7 @@ for (const m of mutations) {
       exit: result.exit,
       failedTitles: result.failedTitles,
       vitestDigest: result.digest,
+      ...result.counts,
     });
   } catch (err) {
     failure = err;
@@ -298,13 +330,19 @@ for (const m of mutations) {
     const green = runVitest(`${m.id} — restored`);
     console.log(`restored sha256: ${restoredDigest}`);
     console.log(
-      `restored counts: files 0 failed | tests 0 failed | skipped as in vitest summary | exit ${green.exit}`,
+      `restored counts: files ${green.counts.filesFailed} failed, ${green.counts.filesPassed} passed, ${green.counts.filesTotal} total | tests ${green.counts.testsFailed} failed, ${green.counts.testsPassed} passed, ${green.counts.testsTotal} total | skipped ${green.counts.skipped} | exit ${green.exit}`,
     );
     summary.push({
       id: `${m.id} restored`,
       restoredDigest,
       restoredExit: green.exit,
-      restoredFailedCount: green.failedTitles.length,
+      restoredFilesFailed: green.counts.filesFailed,
+      restoredFilesPassed: green.counts.filesPassed,
+      restoredFilesTotal: green.counts.filesTotal,
+      restoredTestsFailed: green.counts.testsFailed,
+      restoredTestsPassed: green.counts.testsPassed,
+      restoredTestsTotal: green.counts.testsTotal,
+      restoredSkipped: green.counts.skipped,
       restoredPassedDigest: green.digest,
     });
     if (failure) break;
