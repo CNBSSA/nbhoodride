@@ -6,21 +6,11 @@ import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useToast } from '@/hooks/use-toast';
 import { Link, useLocation } from 'wouter';
-import { getCsrfToken } from '@/lib/queryClient';
+import { postAuthJson } from '@/lib/pageCsrfRequests';
 
 type Method = 'sms' | 'email';
 
-async function post(path: string, body: unknown) {
-  const response = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() ?? '' },
-    body: JSON.stringify(body),
-    credentials: 'include',
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.message || 'Request failed');
-  return data;
-}
+const post = postAuthJson;
 
 /**
  * Two ways back in. "Text me a code" is the default when the server has

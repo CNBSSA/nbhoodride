@@ -1,11 +1,10 @@
 /**
  * Regression net for csrfMiddleware / csrfTokenEndpoint.
  * Behaviour executed against a real Express app — not string pins alone.
- * WO #11155 cure 3: CSRF-before-limiters proved behaviourally elsewhere;
- * every AUTH_LIMITER_PATHS mount + adjacent /api POSTs (incl invitations/
- * approve/delivered) + every client CSRF page + every storage call site
- * named in Keith cure-2 — each ungrouped with its own executed or expressly
- * bounded regression (no OR source loops).
+ * WO #11155 cure 4: nine client pages execute the production helper each
+ * page calls (pageCsrfRequests.ts) under a stubbed fetch — X-CSRF-Token
+ * actually sent, not a self-built headers mirror. Cure 3 CSRF-before-limiters,
+ * AUTH_LIMITER_PATHS, adjacent POSTs, storage sites unchanged.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import express from "express";
@@ -23,6 +22,15 @@ import {
 } from "./adminSetupHttp";
 import { getCsrfToken, apiRequest } from "../client/src/lib/queryClient";
 import { installCsrfFetch } from "../client/src/lib/csrf";
+import {
+  postEmailLogin,
+  postSignup,
+  postAuthJson,
+  postResetPassword,
+  postLogout,
+  postTestLogin,
+  csrfApiCall,
+} from "../client/src/lib/pageCsrfRequests";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -40,6 +48,34 @@ function withDocCookie<T>(token: string, fn: () => T): T {
     return fn();
   } finally {
     (globalThis as any).document = prev;
+  }
+}
+
+/** Stub global fetch; return captured RequestInit headers (and url). */
+async function withCapturedFetch<T>(
+  token: string,
+  run: () => Promise<T>,
+): Promise<{ result: T; url: string; headers: Record<string, string>; init: RequestInit }> {
+  const prevDoc = (globalThis as any).document;
+  const prevFetch = globalThis.fetch;
+  let capturedUrl = "";
+  let capturedInit: RequestInit = {};
+  (globalThis as any).document = { cookie: `csrf_token=${token}; path=/` };
+  globalThis.fetch = (async (url: any, init?: RequestInit) => {
+    capturedUrl = String(url);
+    capturedInit = init ?? {};
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const result = await run();
+    const headers = (capturedInit.headers ?? {}) as Record<string, string>;
+    return { result, url: capturedUrl, headers, init: capturedInit };
+  } finally {
+    (globalThis as any).document = prevDoc;
+    globalThis.fetch = prevFetch;
   }
 }
 
@@ -540,87 +576,124 @@ describe("WO #11155 ungrouped impact embedders (one regression per embedder)", (
     }
   });
 
-  // --- Client CSRF pages: each separately; header actually sent; no OR loop ---
+  // --- Client CSRF pages: each executes the production helper the page calls;
+  //     fetch is captured — no self-built headers mirror. ---
 
-  it("embedder Login.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("login-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/Login.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("login-csrf-tok");
-    });
+  it("embedder Login.tsx — X-CSRF-Token actually sent on postEmailLogin (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/Login.tsx"), "utf8");
+    expect(src).toContain("postEmailLogin");
+    expect(src).toContain("await postEmailLogin(email, password)");
+    const { url, headers, init } = await withCapturedFetch("login-csrf-tok", () =>
+      postEmailLogin("a@b.c", "Secret1!"),
+    );
+    expect(url).toBe("/api/auth/email-login");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("login-csrf-tok");
+    expect(headers["Content-Type"]).toBe("application/json");
   });
 
-  it("embedder Signup.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("signup-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/Signup.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("signup-csrf-tok");
-    });
+  it("embedder Signup.tsx — X-CSRF-Token actually sent on postSignup (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/Signup.tsx"), "utf8");
+    expect(src).toContain("postSignup");
+    expect(src).toContain("await postSignup({");
+    const { url, headers, init } = await withCapturedFetch("signup-csrf-tok", () =>
+      postSignup({
+        email: "a@b.c",
+        password: "Secret1!",
+        firstName: "A",
+        lastName: "B",
+        phone: "2025550100",
+        termsAccepted: true,
+        wantsToDrive: false,
+        privacyAccepted: true,
+      }),
+    );
+    expect(url).toBe("/api/auth/signup");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("signup-csrf-tok");
   });
 
-  it("embedder ForgotPassword.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("forgot-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/ForgotPassword.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("forgot-csrf-tok");
-    });
+  it("embedder ForgotPassword.tsx — X-CSRF-Token actually sent on postAuthJson (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/ForgotPassword.tsx"), "utf8");
+    expect(src).toContain("postAuthJson");
+    expect(src).toMatch(/const post = postAuthJson/);
+    const { url, headers, init } = await withCapturedFetch("forgot-csrf-tok", () =>
+      postAuthJson("/api/auth/forgot-password", { email: "a@b.c" }),
+    );
+    expect(url).toBe("/api/auth/forgot-password");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("forgot-csrf-tok");
   });
 
-  it("embedder ResetPassword.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("reset-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/ResetPassword.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("reset-csrf-tok");
-    });
+  it("embedder ResetPassword.tsx — X-CSRF-Token actually sent on postResetPassword (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/ResetPassword.tsx"), "utf8");
+    expect(src).toContain("postResetPassword");
+    expect(src).toContain("await postResetPassword(token, newPassword)");
+    const { url, headers, init } = await withCapturedFetch("reset-csrf-tok", () =>
+      postResetPassword("tok", "Newpassw0rd!"),
+    );
+    expect(url).toBe("/api/auth/reset-password");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("reset-csrf-tok");
   });
 
-  it("embedder Profile.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("profile-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/Profile.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("profile-csrf-tok");
-    });
+  it("embedder Profile.tsx — X-CSRF-Token actually sent on postLogout (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/Profile.tsx"), "utf8");
+    expect(src).toContain("postLogout");
+    expect(src).toContain("await postLogout()");
+    const { url, headers, init } = await withCapturedFetch("profile-csrf-tok", () => postLogout());
+    expect(url).toBe("/api/auth/logout");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("profile-csrf-tok");
+    expect(headers["Content-Type"]).toBeUndefined();
   });
 
-  it("embedder TestLogin.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("testlogin-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/TestLogin.tsx"), "utf8");
-      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("testlogin-csrf-tok");
-    });
+  it("embedder TestLogin.tsx — X-CSRF-Token actually sent on postTestLogin (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/TestLogin.tsx"), "utf8");
+    expect(src).toContain("postTestLogin");
+    expect(src).toContain("await postTestLogin(email, password)");
+    const { url, headers, init } = await withCapturedFetch("testlogin-csrf-tok", () =>
+      postTestLogin("a@b.c", "Secret1!"),
+    );
+    expect(url).toBe("/api/auth/test-login");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("testlogin-csrf-tok");
   });
 
-  it("embedder RecipientApprovalPage.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("approve-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/RecipientApprovalPage.tsx"), "utf8");
-      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("approve-csrf-tok");
-    });
+  it("embedder RecipientApprovalPage.tsx — X-CSRF-Token actually sent on csrfApiCall (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/RecipientApprovalPage.tsx"), "utf8");
+    expect(src).toContain("csrfApiCall");
+    expect(src).toMatch(/const call = csrfApiCall/);
+    const { url, headers, init } = await withCapturedFetch("approve-csrf-tok", () =>
+      csrfApiCall("POST", "/api/approve/tok/approve"),
+    );
+    expect(url).toBe("/api/approve/tok/approve");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("approve-csrf-tok");
   });
 
-  it("embedder BusinessLogin.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("bizlogin-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/portal/BusinessLogin.tsx"), "utf8");
-      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("bizlogin-csrf-tok");
-    });
+  it("embedder BusinessLogin.tsx — X-CSRF-Token actually sent on postEmailLogin (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/portal/BusinessLogin.tsx"), "utf8");
+    expect(src).toContain("postEmailLogin");
+    expect(src).toContain("await postEmailLogin(email, password)");
+    const { url, headers, init } = await withCapturedFetch("bizlogin-csrf-tok", () =>
+      postEmailLogin("biz@b.c", "Secret1!"),
+    );
+    expect(url).toBe("/api/auth/email-login");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("bizlogin-csrf-tok");
   });
 
-  it("embedder JoinOrganization.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
-    withDocCookie("join-csrf-tok", () => {
-      const src = readFileSync(join(ROOT, "client/src/pages/portal/JoinOrganization.tsx"), "utf8");
-      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
-      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
-      expect(headers["X-CSRF-Token"]).toBe("join-csrf-tok");
-    });
+  it("embedder JoinOrganization.tsx — X-CSRF-Token actually sent on csrfApiCall (page helper)", async () => {
+    const src = readFileSync(join(ROOT, "client/src/pages/portal/JoinOrganization.tsx"), "utf8");
+    expect(src).toContain("csrfApiCall");
+    expect(src).toMatch(/const call = csrfApiCall/);
+    const { url, headers, init } = await withCapturedFetch("join-csrf-tok", () =>
+      csrfApiCall("POST", "/api/org/invitations/tok/accept", { firstName: "A" }),
+    );
+    expect(url).toBe("/api/org/invitations/tok/accept");
+    expect(init.method).toBe("POST");
+    expect(headers["X-CSRF-Token"]).toBe("join-csrf-tok");
   });
 
   it("embedder adminSetupPage.ts — X-CSRF-Token header pin (executed send covered in adminSetup.csrf.test)", () => {

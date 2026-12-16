@@ -388,4 +388,18 @@ Decisions, credentials, or approvals only you can provide. Agent prepares; you f
 | Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; `virtualCardBalance` `"1000.00"` pinned |
 | Track B | Unchanged; branch only; no PR (autoCreatePr false) |
 
+### WO #11155 Keith Gate 1 cure 4 (proof-only blockers) — Post-implementation audit (2026-12-16)
+
+| Gate | Result |
+|------|--------|
+| Refs at start | `wo-11155` `e984fc1417c583afa16942e199b49e523debc9fd`; develop `f7419f74a7ae1e539c6767c58dd67760d6bbbe20`; main `1f2a12ee85287d42e172ebf0b78e1bb9f6663f40` — matched; not moved |
+| Blockers reproduced | (1) nine client-page tests were source pin + self-built headers mirror (no fetch executed); (2) mutation evidence abbreviated (ellipsis / missing restored digests / missing RED passed counts) |
+| Cure 1 | Extracted behaviour-identical `client/src/lib/pageCsrfRequests.ts`; nine pages call helpers; each embedder test executes helper under stubbed fetch and asserts `X-CSRF-Token` actually sent + page still calls helper |
+| Cure 2 | Five ephemeral mutations (no tracked rewrite script); full FAIL titles, exits, sha256 before/mutated/restored, passed/failed/skipped RED and restored inline; 5/5 RED then restored; `csrfProtection.ts` byte-identical to develop |
+| `npm test` | 792 passed (local); targeted `adminSetup.csrf` + `csrfProtection` 120 passed |
+| `npm run check` | Exit 1 — only three `@sentry/node` errors in `server/errorReporting.ts` (builder env; unchanged scope: migration-drift, pwa-assets, workflows, map-tiles, tsc) |
+| CI | check-runs/statuses **0/0/0, not green**; eight workflows named; Journey Tests steps named — unrun (no PR; local ≠ CI) |
+| Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; `virtualCardBalance` `"1000.00"` pinned |
+| Track B | Unchanged; branch only; no PR (autoCreatePr false) |
+
 *Update this file at the end of every autonomous engagement.*

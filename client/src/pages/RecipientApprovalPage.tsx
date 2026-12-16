@@ -12,17 +12,12 @@ import { Package, CheckCircle, XCircle } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
-import { getCsrfToken } from "@/lib/queryClient";
+import { csrfApiCall } from "@/lib/pageCsrfRequests";
 import { BRAND } from "@shared/branding";
 
 interface View { state: string; shopName: string; jobLabel: string; parcelLabel: string; fee: string; windowText: string | null; dropAddress: string | null; recipientName: string | null }
 
-async function call<T>(method: string, url: string): Promise<T> {
-  const res = await fetch(url, { method, credentials: "include", headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" } });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.message || `Request failed (${res.status})`);
-  return data as T;
-}
+const call = csrfApiCall;
 
 export default function RecipientApprovalPage() {
   const { token } = useParams<{ token: string }>();

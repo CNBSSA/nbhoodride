@@ -5,7 +5,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiRequest, getCsrfToken } from "@/lib/queryClient";
+import { apiRequest } from "@/lib/queryClient";
+import { postLogout } from "@/lib/pageCsrfRequests";
 import { useAuth } from "@/hooks/useAuth";
 import { useRidePreferences } from "@/hooks/useRidePreferences";
 import { useFeatureFlags } from "@/hooks/useStripeConfig";
@@ -201,11 +202,7 @@ export default function Profile() {
 
   const handleLogout = async () => {
     try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'X-CSRF-Token': getCsrfToken() ?? '' },
-        credentials: 'include',
-      });
+      await postLogout();
       
       // Invalidate auth cache to clear user state
       await queryClient.invalidateQueries({ queryKey: ['/api/auth/user'] });
