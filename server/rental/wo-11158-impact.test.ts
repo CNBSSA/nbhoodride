@@ -1,6 +1,6 @@
 /**
  * WO #11158 — bounded impact regression per embedder (function/route-bounded reads).
- * Fleet reviewFleetCar and POST /api/admin/fleets/:id/cars/:carId/review are out of scope.
+ * Private-owner review only; fleet review is pinned separately (reviewFleetCar route).
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -10,13 +10,16 @@ import { describe, expect, it } from "vitest";
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (rel: string) => readFileSync(join(root, rel), "utf8");
 
-/** Function-bounded slice through the next export (skips return-type braces). */
+/** Function-bounded slice through the next export (async or sync). */
 function fnRegion(source: string, fnName: string): string {
-  const sig = `export async function ${fnName}`;
-  const i = source.indexOf(sig);
-  if (i < 0) return "";
-  const next = source.indexOf("export async function", i + sig.length);
-  return next < 0 ? source.slice(i) : source.slice(i, next);
+  for (const sig of [`export async function ${fnName}`, `export function ${fnName}`, `async function ${fnName}`]) {
+    const i = source.indexOf(sig);
+    if (i < 0) continue;
+    const rest = source.slice(i + sig.length);
+    const nextRel = rest.search(/\nexport (async )?function /);
+    return nextRel < 0 ? source.slice(i) : source.slice(i, i + sig.length + nextRel);
+  }
+  return "";
 }
 
 function exportFnBody(source: string, fnName: string): string {
@@ -36,6 +39,7 @@ function exportFnBody(source: string, fnName: string): string {
 }
 
 const ownersTs = read("server/rental/owners.ts");
+const fleetRoutesTs = read("server/fleet/routes.ts");
 const routesTs = read("server/rental/routes.ts");
 const carsTs = read("server/rental/cars.ts");
 const bookingsTs = read("server/rental/bookings.ts");
@@ -83,16 +87,21 @@ describe("WO #11158 OwnerCarReview UI wiring (RentalPanel.tsx)", () => {
   });
 });
 
-describe("WO #11158 admin rentals tab embed", () => {
-  it("mounts RentalPanel on the rentals tab when rental is enabled", () => {
-    expect(adminDash).toMatch(/import \{ RentalPanel \} from "@\/components\/admin\/RentalPanel"/);
-    expect(adminDash).toMatch(/activeTab === "rentals" && flags\.rentalEnabled && <RentalPanel/);
+describe("WO #11158 admin rentals tab embed (AdminDashboard.tsx)", () => {
+  it("imports RentalPanel and mounts it only on the rentals tab when rental is enabled", () => {
+    const importLine = adminDash.match(/import \{ RentalPanel \} from "@\/components\/admin\/RentalPanel";/)?.[0] ?? "";
+    expect(importLine).toBeTruthy();
+    const mountAt = adminDash.indexOf('activeTab === "rentals" && flags.rentalEnabled && <RentalPanel');
+    expect(mountAt).toBeGreaterThan(-1);
+    expect(adminDash.slice(mountAt, mountAt + 120)).toMatch(/<RentalPanel\s*\/>/);
   });
 });
 
-describe("WO #11158 MyCars shared RentalPanel imports", () => {
+describe("WO #11158 MyCars shared RentalPanel imports (MyCars.tsx)", () => {
   it("reuses RentalPanel upload helpers without duplicating owner review UI", () => {
-    expect(myCars).toMatch(/from "@\/components\/admin\/RentalPanel"/);
+    const importAt = myCars.indexOf('from "@/components/admin/RentalPanel"');
+    expect(importAt).toBeGreaterThan(-1);
+    expect(myCars.slice(0, importAt + 80)).toMatch(/from "@\/components\/admin\/RentalPanel"/);
     expect(myCars).not.toMatch(/OwnerCarReview/);
     expect(myCars).not.toMatch(/ownerCarReviewApproveWords/);
   });
@@ -115,24 +124,39 @@ describe("WO #11158 qualificationProblems callers (rental module)", () => {
     expect(fnRegion(bookingsTs, "confirmRental")).toMatch(/qualificationProblems\(car/);
     expect(fnRegion(bookingsTs, "collectRental")).toMatch(/qualificationProblems\(carNow/);
   });
-  it("drivers fleet paths still gate on qualificationProblems", () => {
-    expect(driversTs).toMatch(/qualificationProblems\(car, now\)/);
-    expect(driversTs).toMatch(/qualificationProblems\(carNow/);
+  it("drivers.offeredCar gates fleet offers on qualificationProblems", () => {
+    expect(fnRegion(driversTs, "offeredCar")).toMatch(/qualificationProblems\(car, now\)/);
+  });
+  it("drivers.listFleetCarsForDrivers skips cars with qualificationProblems", () => {
+    expect(fnRegion(driversTs, "listFleetCarsForDrivers")).toMatch(/qualificationProblems\(car, now\)/);
+  });
+  it("drivers.assignFleetCar refuses when qualificationProblems is non-empty", () => {
+    expect(fnRegion(driversTs, "assignFleetCar")).toMatch(/qualificationProblems\(car/);
+  });
+  it("drivers.handOverFleetCar refuses when qualificationProblems is non-empty", () => {
+    expect(fnRegion(driversTs, "handOverFleetCar")).toMatch(/qualificationProblems\(carNow/);
   });
   it("sweep.runRentalSweep hides cars when qualificationProblems is non-empty", () => {
     expect(fnRegion(sweepTs, "runRentalSweep")).toMatch(/qualificationProblems\(car, now\)/);
   });
-  it("shared helper ownerCarQualificationBlockersForApprove filters only the pending-review line", () => {
-    expect(sharedRental).toMatch(/ownerCarQualificationBlockersForApprove/);
-    expect(sharedRental).toMatch(/reviewStatus: "approved"/);
-    expect(sharedRental).toMatch(/filter\(\(p\) => p !== OWNER_CAR_PENDING_REVIEW_PROBLEM\)/);
+  it("shared helper ownerCarQualificationBlockersForApprove filters only the pending-review line (no reviewStatus rewrite)", () => {
+    const helper = exportFnBody(sharedRental, "ownerCarQualificationBlockersForApprove");
+    expect(helper).toMatch(/qualificationProblems\(car, now\)/);
+    expect(helper).toMatch(/filter\(\(p\) => p !== OWNER_CAR_PENDING_REVIEW_PROBLEM\)/);
+    expect(helper).not.toMatch(/reviewStatus:\s*"approved"/);
   });
 });
 
-describe("WO #11158 fleet reviewFleetCar unchanged (no private-owner bypass)", () => {
-  it("fleet car review does not import ownerCarQualificationBlockersForApprove", () => {
-    expect(fleetCarsTs).not.toMatch(/ownerCarQualificationBlockersForApprove/);
-    expect(fleetCarsTs).toMatch(/export async function reviewFleetCar/);
-    expect(fleetCarsTs).toMatch(/fleetCarProblems/);
+describe("WO #11158 fleet car review route (separate from private owner review)", () => {
+  const fleetRouteStart = fleetRoutesTs.indexOf('app.post("/api/admin/fleets/:id/cars/:carId/review"');
+  const fleetHandler = fleetRoutesTs.slice(fleetRouteStart, fleetRoutesTs.indexOf("});", fleetRouteStart) + 3);
+  it("POST /api/admin/fleets/:id/cars/:carId/review delegates to reviewFleetCar only", () => {
+    expect(fleetHandler).toMatch(/gate, isAdminOrSessionAuth/);
+    expect(fleetHandler).toMatch(/reviewFleetCar\(String\(req\.params\.id\), String\(req\.params\.carId\)/);
+  });
+  it("reviewFleetCar uses fleetCarProblems, not ownerCarQualificationBlockersForApprove", () => {
+    const body = exportFnBody(fleetCarsTs, "reviewFleetCar");
+    expect(body).toMatch(/fleetCarProblems\(next, now\)/);
+    expect(body).not.toMatch(/ownerCarQualificationBlockersForApprove/);
   });
 });

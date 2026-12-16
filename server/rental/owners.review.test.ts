@@ -9,12 +9,34 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { ownerCarQualificationBlockersForApprove, OWNER_CAR_PENDING_REVIEW_PROBLEM } from "@shared/rental";
 
-const ownersSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "owners.ts"), "utf8");
+const ownersPath = join(dirname(fileURLToPath(import.meta.url)), "owners.ts");
+const ownersSource = readFileSync(ownersPath, "utf8");
 
-describe("reviewOwnerCar approve guard (owners.ts entry path)", () => {
-  it("loads existing car and refuses approve while ownerCarQualificationBlockersForApprove is non-empty", () => {
-    expect(ownersSource).toMatch(/ownerCarQualificationBlockersForApprove\(existing, now\)/);
-    expect(ownersSource).toMatch(/This car cannot be listed yet\./);
+function reviewOwnerCarBody(): string {
+  const sig = "export async function reviewOwnerCar";
+  const i = ownersSource.indexOf(sig);
+  const rest = ownersSource.slice(i + sig.length);
+  const next = rest.search(/\nexport async function /);
+  const region = next < 0 ? ownersSource.slice(i) : ownersSource.slice(i, i + sig.length + next);
+  const open = region.indexOf(") {");
+  const bodyStart = region.indexOf("{", open);
+  let depth = 0;
+  for (let j = bodyStart; j < region.length; j++) {
+    if (region[j] === "{") depth++;
+    else if (region[j] === "}") {
+      depth--;
+      if (depth === 0) return region.slice(bodyStart, j + 1);
+    }
+  }
+  return region;
+}
+
+describe("reviewOwnerCar approve guard (owners.ts reviewOwnerCar only)", () => {
+  const body = reviewOwnerCarBody();
+  it("refuses approve via ownerCarQualificationBlockersForApprove before any write", () => {
+    expect(body).toMatch(/ownerCarQualificationBlockersForApprove\(existing, now\)/);
+    expect(body).toMatch(/This car cannot be listed yet\./);
+    expect(body.indexOf("ownerCarQualificationBlockersForApprove")).toBeLessThan(body.indexOf("db.update"));
   });
 });
 
@@ -43,5 +65,20 @@ describe("reviewOwnerCar approve guard (ownerCarQualificationBlockersForApprove)
     );
     expect(blockers.some((p) => /insurance card/.test(p))).toBe(true);
     expect(blockers.some((p) => /registration card/.test(p))).toBe(false);
+  });
+
+  it("rejected but otherwise complete refuses approve with the send-back line only", () => {
+    const inAYear = new Date("2027-09-27T00:00:00Z");
+    const blockers = ownerCarQualificationBlockersForApprove({
+      ...{
+        ownerKind: "private", year: 2022, seats: 5, licensePlate: "3AB1234", vin: "1HGCM82633A004352",
+        photos: ["/a", "/b", "/c", "/d"], dailyPrice: "49.00", deposit: "200.00",
+        pickupLocation: { lat: 38.9, lng: -76.8, address: "PG Ride lot, Largo, MD" },
+        inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
+        registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o",
+      },
+      reviewStatus: "rejected",
+    }, new Date("2026-09-27T12:00:00Z"));
+    expect(blockers).toEqual(["PG Ride could not accept the papers; see the note, fix them and send again."]);
   });
 });

@@ -131,7 +131,7 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
  * pending-review line itself.
  */
 export function ownerCarQualificationBlockersForApprove(car: CarForQualification, now: Date = new Date()): string[] {
-  return qualificationProblems({ ...car, reviewStatus: "approved" }, now).filter((p) => p !== OWNER_CAR_PENDING_REVIEW_PROBLEM);
+  return qualificationProblems(car, now).filter((p) => p !== OWNER_CAR_PENDING_REVIEW_PROBLEM);
 }
 
 /** Words for the admin toast after accepting a private owner's papers — never claims listing when something still blocks it. */

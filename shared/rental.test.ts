@@ -210,8 +210,13 @@ describe("ownerCarQualificationBlockersForApprove", () => {
   it("is empty when the car would qualify once approved", () => {
     expect(ownerCarQualificationBlockersForApprove({ ...privateComplete, reviewStatus: "pending" }, now)).toEqual([]);
   });
-  it("does not leave a rejected review row blocking re-approval when the car is otherwise complete", () => {
-    expect(ownerCarQualificationBlockersForApprove({ ...privateComplete, reviewStatus: "rejected" }, now)).toEqual([]);
+  it("rejected complete keeps the send-back line as the only approve blocker", () => {
+    expect(ownerCarQualificationBlockersForApprove({ ...privateComplete, reviewStatus: "rejected" }, now)).toEqual([
+      "PG Ride could not accept the papers; see the note, fix them and send again.",
+    ]);
+  });
+  it("approved complete has no approve blockers", () => {
+    expect(ownerCarQualificationBlockersForApprove(privateComplete, now)).toEqual([]);
   });
 });
 
