@@ -4,6 +4,10 @@ import { Session, check, section, FIXTURES, serverLog, tinyPng, tinyPdf } from "
  * WO #11156 — Send to PG Ride to check must refuse a private car until it has
  * at least four distinct car photos and all four papers. Server is authoritative;
  * refusal must not insert or page ops. Fleet car creation is unchanged.
+ *
+ * Full-suite safe: log assertions use byte offsets into the single server log
+ * (journey 32 also emits "A private car to check") and match alert text to the
+ * specimen plate where a complete send must page.
  */
 export async function run({ base, db, server }) {
   const admin = new Session(base);
@@ -11,19 +15,32 @@ export async function run({ base, db, server }) {
   const owner = new Session(base);
   await owner.csrf();
   const email = `e2e-wo11156-${Date.now()}@example.com`;
-  const ids = [];
-  const upload = async (session, pdf = false) => {
-    const up = await session.req("POST", "/api/objects/upload?store=db", {});
-    const path = new URL(up.json?.uploadURL ?? "http://x/").pathname;
-    return (await session.req("PUT", path, pdf ? tinyPdf() : tinyPng(), { "Content-Type": pdf ? "application/pdf" : "image/png" })).status === 200 ? path : null;
-  };
-  const logShows = async (re) => {
+  const userIds = [];
+  const carIds = [];
+  const objectIds = [];
+
+  const markLog = () => serverLog(server).length;
+  const logSince = (from) => serverLog(server).slice(from);
+  const logShowsIn = async (textFn, re) => {
     for (let i = 0; i < 25; i++) {
-      if (re.test(serverLog(server))) return true;
+      if (re.test(textFn())) return true;
       await new Promise((r) => setTimeout(r, 200));
     }
     return false;
   };
+  const privateCheckLines = (chunk) => chunk.match(/\[ops-alert\][^\n]*🔑 A private car to check[^\n]*/g) ?? [];
+  const alertsNamingPlate = (chunk, plate) => privateCheckLines(chunk).filter((line) => line.includes(plate));
+
+  const upload = async (session, pdf = false) => {
+    const up = await session.req("POST", "/api/objects/upload?store=db", {});
+    const path = new URL(up.json?.uploadURL ?? "http://x/").pathname;
+    const put = await session.req("PUT", path, pdf ? tinyPdf() : tinyPng(), { "Content-Type": pdf ? "application/pdf" : "image/png" });
+    if (put.status !== 200) return null;
+    const id = path.match(/\/api\/objects\/db-upload\/([0-9a-f-]{36})/i)?.[1];
+    if (id) objectIds.push(id);
+    return path;
+  };
+
   const bare = {
     make: "Toyota",
     model: "Corolla",
@@ -46,11 +63,12 @@ export async function run({ base, db, server }) {
       privacyAccepted: true,
     });
     const { rows: [user] } = await db.query("SELECT id FROM users WHERE email=$1", [email]);
-    ids.push(user.id);
+    userIds.push(user.id);
     await admin.req("POST", `/api/admin/users/${user.id}/approve`, {});
     await owner.login(email, "Str0ng!Pass123");
 
     const beforeCount = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
+    const logEmpty = markLog();
     const empty = await owner.req("POST", "/api/rent/my-cars", bare);
     check(
       "WO11156 empty photos and papers: HTTP 400",
@@ -66,11 +84,21 @@ export async function run({ base, db, server }) {
     check("WO11156 names proof of ownership", probs.some((p) => /proof of ownership/.test(p)));
     const afterCount = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
     check("WO11156 refusal creates no car row", afterCount === beforeCount, `${beforeCount} -> ${afterCount}`);
-    check("WO11156 refusal sends no ops alert", !(await logShows(/A private car to check/)));
+    check(
+      "WO11156 refusal sends no ops alert",
+      privateCheckLines(logSince(logEmpty)).length === 0,
+      `${privateCheckLines(logSince(logEmpty)).length} new private-check alert(s)`,
+    );
 
     const p1 = await upload(owner);
-    const threeDup = await owner.req("POST", "/api/rent/my-cars", { ...bare, photos: [p1, p1, p1] });
-    check("WO11156 three duplicate photos refused", threeDup.status === 400 && /At least 4 photos/.test(threeDup.json?.problems?.join(" ") ?? ""), JSON.stringify(threeDup.json));
+    const logDup = markLog();
+    const threeDup = await owner.req("POST", "/api/rent/my-cars", { ...bare, licensePlate: `W56D${String(Date.now()).slice(-3)}`, photos: [p1, p1, p1] });
+    check(
+      "WO11156 three duplicate photos refused",
+      threeDup.status === 400 && /At least 4 photos/.test(threeDup.json?.problems?.join(" ") ?? ""),
+      JSON.stringify(threeDup.json),
+    );
+    check("WO11156 dup attempt sends no ops alert", privateCheckLines(logSince(logDup)).length === 0);
 
     const photos = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
     const papers = {
@@ -79,21 +107,77 @@ export async function run({ base, db, server }) {
       inspectionDocUrl: await upload(owner, true),
       ownershipDocUrl: await upload(owner, true),
     };
-    const noReg = await owner.req("POST", "/api/rent/my-cars", { ...bare, photos, ...papers, registrationDocUrl: "" });
-    check("WO11156 missing registration alone", noReg.status === 400 && (noReg.json?.problems ?? []).some((p) => /registration card/.test(p)), JSON.stringify(noReg.json));
+    const logNoReg = markLog();
+    const noReg = await owner.req("POST", "/api/rent/my-cars", { ...bare, licensePlate: `W56R${String(Date.now()).slice(-3)}`, photos, ...papers, registrationDocUrl: "" });
+    check(
+      "WO11156 missing registration alone",
+      noReg.status === 400 && (noReg.json?.problems ?? []).some((p) => /registration card/.test(p)),
+      JSON.stringify(noReg.json),
+    );
+    check("WO11156 missing registration sends no ops alert", privateCheckLines(logSince(logNoReg)).length === 0);
 
     const stranger = new Session(base);
     await stranger.login(FIXTURES.driver.email);
-    const stolen = await owner.req("POST", "/api/rent/my-cars", {
+    const foreignPhotoPlate = `W56F${String(Date.now()).slice(-3)}`;
+    const logForeignPhoto = markLog();
+    const carsBeforeForeignPhoto = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
+    const foreignPhoto = await owner.req("POST", "/api/rent/my-cars", {
       ...bare,
-      licensePlate: `W57${String(Date.now()).slice(-4)}`,
+      licensePlate: foreignPhotoPlate,
       photos: [await upload(stranger)],
       registrationDocUrl: papers.registrationDocUrl,
     });
-    check("WO11156 foreign photo still refused by verification", stolen.status === 403 || stolen.status === 400, `${stolen.status} ${stolen.json?.message}`);
+    check(
+      "WO11156 foreign photo: HTTP 403",
+      foreignPhoto.status === 403,
+      `${foreignPhoto.status} ${JSON.stringify(foreignPhoto.json)}`,
+    );
+    check(
+      "WO11156 foreign photo: not-yours message",
+      /not yours/i.test(foreignPhoto.json?.message ?? ""),
+      foreignPhoto.json?.message ?? "",
+    );
+    check(
+      "WO11156 foreign photo creates no car row",
+      Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n) === carsBeforeForeignPhoto,
+    );
+    check("WO11156 foreign photo sends no ops alert", privateCheckLines(logSince(logForeignPhoto)).length === 0);
+
+    const foreignRegPlate = `W56P${String(Date.now()).slice(-3)}`;
+    const logForeignPaper = markLog();
+    const carsBeforeForeignPaper = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
+    const foreignPaper = await owner.req("POST", "/api/rent/my-cars", {
+      ...bare,
+      licensePlate: foreignRegPlate,
+      photos,
+      registrationDocUrl: await upload(stranger, true),
+      insuranceDocUrl: papers.insuranceDocUrl,
+      inspectionDocUrl: papers.inspectionDocUrl,
+      ownershipDocUrl: papers.ownershipDocUrl,
+    });
+    check("WO11156 foreign registration doc: HTTP 403", foreignPaper.status === 403, `${foreignPaper.status}`);
+    check("WO11156 foreign registration doc: not-yours message", /not yours/i.test(foreignPaper.json?.message ?? ""));
+    check(
+      "WO11156 foreign paper creates no car row",
+      Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n) === carsBeforeForeignPaper,
+    );
+    check("WO11156 foreign paper sends no ops alert", privateCheckLines(logSince(logForeignPaper)).length === 0);
+
+    const wrongPaperPlate = `W56W${String(Date.now()).slice(-3)}`;
+    const logWrongPaper = markLog();
+    const wrongPaper = await owner.req("POST", "/api/rent/my-cars", {
+      ...bare,
+      licensePlate: wrongPaperPlate,
+      photos,
+      ...papers,
+      registrationDocUrl: "https://evil.example/not-pgride.jpg",
+    });
+    check("WO11156 wrong registration path refused", wrongPaper.status === 400 && /not a file PG Ride uploaded/i.test(wrongPaper.json?.message ?? ""), JSON.stringify(wrongPaper.json));
+    check("WO11156 wrong paper sends no ops alert", privateCheckLines(logSince(logWrongPaper)).length === 0);
 
     section("Complete private specimen pending/hidden; fleet neighbour unchanged");
     const plate = `W58${String(Date.now()).slice(-4)}`;
+    const logComplete = markLog();
     const made = await owner.req("POST", "/api/rent/my-cars", {
       ...bare,
       licensePlate: plate,
@@ -108,12 +192,20 @@ export async function run({ base, db, server }) {
       insuranceExpires: inAYear,
       pickupLocation: { lat: 38.9073, lng: -76.7781, address: "12 Elm St, Bowie, MD" },
     });
+    if (made.json?.id) carIds.push(made.json.id);
     check(
       "WO11156 complete car is private pending hidden",
       made.status === 200 && made.json?.ownerKind === "private" && made.json?.reviewStatus === "pending" && made.json?.status === "hidden",
       JSON.stringify(made.json),
     );
-    check("WO11156 complete car pages ops", await logShows(/A private car to check/));
+    check("WO11156 complete daily price to cent", made.json?.dailyPrice === "55.00", String(made.json?.dailyPrice));
+    check("WO11156 complete deposit to cent", made.json?.deposit === "250.00", String(made.json?.deposit));
+    const completeChunk = logSince(logComplete);
+    check(
+      "WO11156 complete car pages ops naming this plate",
+      (await logShowsIn(() => completeChunk, /🔑 A private car to check/)) && alertsNamingPlate(completeChunk, plate).length === 1,
+      `alerts for plate: ${alertsNamingPlate(completeChunk, plate).length}`,
+    );
 
     const fleetBare = await admin.req("POST", "/api/admin/rental/cars", {
       make: "Ford",
@@ -123,9 +215,22 @@ export async function run({ base, db, server }) {
       licensePlate: `FLT${String(Date.now()).slice(-4)}`,
       dailyPrice: 45,
     });
+    if (fleetBare.json?.id) carIds.push(fleetBare.json.id);
     check("WO11156 fleet create unchanged (still accepts core fields only)", fleetBare.status === 200 && fleetBare.json?.ownerKind === "fleet", `${fleetBare.status}`);
   } finally {
-    if (ids.length) await db.query("DELETE FROM rental_cars WHERE owner_user_id = ANY($1)", [ids]);
-    await db.query("DELETE FROM users WHERE id = ANY($1)", [ids]);
+    if (carIds.length) {
+      await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]);
+      await db.query("DELETE FROM rental_cars WHERE id = ANY($1::varchar[])", [carIds]);
+    }
+    if (userIds.length) {
+      await db.query("DELETE FROM rental_cars WHERE owner_user_id = ANY($1::varchar[])", [userIds]);
+      await db.query("DELETE FROM rental_owner_profiles WHERE user_id = ANY($1::varchar[])", [userIds]);
+    }
+    if (objectIds.length) {
+      await db.query("DELETE FROM stored_objects WHERE id = ANY($1::uuid[])", [objectIds]);
+    }
+    if (userIds.length) {
+      await db.query("DELETE FROM users WHERE id = ANY($1::varchar[])", [userIds]);
+    }
   }
 }

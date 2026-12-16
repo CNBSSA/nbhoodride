@@ -37,19 +37,27 @@ describe("privateOwnerSendToCheckProblems (WO #11156)", () => {
     expect(p).toEqual([`At least ${MIN_PHOTOS} photos of the car are needed (3 on file).`]);
   });
 
-  it("each paper missing alone", () => {
-    const full = { photos: ["/a", "/b", "/c", "/d"], ...papers };
-    expect(privateOwnerSendToCheckProblems({ ...full, registrationDocUrl: null })).toContain("A photo of the registration card is missing.");
-    expect(privateOwnerSendToCheckProblems({ ...full, insuranceDocUrl: null })).toContain("A photo of the insurance card is missing.");
-    expect(privateOwnerSendToCheckProblems({ ...full, inspectionDocUrl: null })).toContain("A photo of the inspection certificate is missing.");
-    expect(privateOwnerSendToCheckProblems({ ...full, ownershipDocUrl: null })).toContain("A photo of the proof of ownership or the owner's permission is missing.");
+  const fullPhotos = { photos: ["/a", "/b", "/c", "/d"], ...papers };
+  it("WO11156 registration card missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, registrationDocUrl: null })).toContain("A photo of the registration card is missing.");
+  });
+  it("WO11156 insurance card is missing when omitted alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, insuranceDocUrl: null })).toContain("A photo of the insurance card is missing.");
+  });
+  it("WO11156 inspection certificate missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, inspectionDocUrl: null })).toContain("A photo of the inspection certificate is missing.");
+  });
+  it("WO11156 proof of ownership or the owner's permission is missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, ownershipDocUrl: null })).toContain(
+      "A photo of the proof of ownership or the owner's permission is missing.",
+    );
   });
 
   it("complete photos and papers passes", () => {
     expect(privateOwnerSendToCheckProblems({ photos: ["/a", "/b", "/c", "/d"], ...papers })).toEqual([]);
   });
 
-  it("mutation RED: photo threshold 3 would pass with only 3 photos (guard restored)", () => {
+  it("simulated threshold: three photos would pass only if MIN_PHOTOS were 3", () => {
     const saved = MIN_PHOTOS;
     const threshold = 3;
     const photos = ["/a", "/b", "/c"];
