@@ -23,6 +23,10 @@ export async function run({ base, db }) {
     return put.status === 200 ? path : null;
   };
   const carIds = [];
+  const { rows: [stripeBefore] } = await db.query(
+    "SELECT stripe_customer_id, stripe_payment_method_id FROM users WHERE id=$1",
+    [FIXTURES.rider.id],
+  );
   try {
     section("Listed qualified car with a confirmed hold");
     const created = await admin.req("POST", "/api/admin/rental/cars", {
@@ -49,6 +53,8 @@ export async function run({ base, db }) {
     const overlapRow = (overlapList.json ?? []).find((c) => c.id === carId);
     check("WO11159-1 overlapping browse still lists the car", overlapList.status === 200 && !!overlapRow, `${overlapList.status}`);
     check("WO11159-2 tagged booked for that window", overlapRow?.bookedForWindow === true, JSON.stringify(overlapRow));
+    check("WO11159-2a daily price is $40.00/day on the public row", overlapRow?.dailyPrice === "40.00", JSON.stringify(overlapRow?.dailyPrice));
+    check("WO11159-2b deposit is $200.00 on the public row", overlapRow?.deposit === "200.00", JSON.stringify(overlapRow?.deposit));
 
     const adjacentFrom = holdEnd;
     const adjacentTo = new Date(new Date(holdEnd).getTime() + 24 * 3600_000).toISOString();
@@ -67,7 +73,22 @@ export async function run({ base, db }) {
     [carId, FIXTURES.driver.id, inDays(30), inDays(31)]);
     const noWin = await rider.req("GET", "/api/rent/cars");
     const bare = (noWin.json ?? []).find((c) => c.id === carId);
-    check("WO11159-5 declined booking is not in bookedPeriods", bare && !bare.bookedPeriods?.some((p) => p.startsAt === new Date(inDays(30)).toISOString()), JSON.stringify(bare?.bookedPeriods));
+    const declinedStart = inDays(30);
+    check("WO11159-5 declined booking is not in bookedPeriods", bare && !bare.bookedPeriods?.some((p) => p.startsAt === new Date(declinedStart).toISOString()), JSON.stringify(bare?.bookedPeriods));
+    const { rows: [declRow] } = await db.query(
+      "SELECT status FROM rental_bookings WHERE car_id=$1 AND starts_at=$2::timestamptz LIMIT 1",
+      [carId, declinedStart],
+    );
+    check("WO11159-5a declined hold status is declined, not cancelled", declRow?.status === "declined", JSON.stringify(declRow?.status));
+    await db.query(
+      `INSERT INTO rental_bookings (car_id, renter_id, starts_at, ends_at, days, daily_price, rental_total, deposit, miles_allowed, status, licence_number, licence_image_url)
+       VALUES ($1,$2,$3,$4,2,'40.00','80.00','200.00',160,'returned','Xpast','/api/objects/db-upload/00000000-0000-4000-8000-0000000000b3')`,
+      [carId, FIXTURES.driver.id, inDays(-10), inDays(-8)],
+    );
+    const afterPast = (await rider.req("GET", "/api/rent/cars")).json?.find((c) => c.id === carId);
+    check("WO11159-5b past returned stay is not in bookedPeriods", afterPast && !afterPast.bookedPeriods?.some((p) => p.startsAt === new Date(inDays(-10)).toISOString()), JSON.stringify(afterPast?.bookedPeriods));
+    const periods = afterPast?.bookedPeriods ?? [];
+    check("WO11159-5c bookedPeriods are sorted by start", periods.every((p, i) => i === 0 || periods[i - 1].startsAt <= p.startsAt));
 
     section("Privacy and booking refusal unchanged");
     check("WO11159-6 bookedPeriods have only dates", overlapRow?.bookedPeriods?.every((p) => Object.keys(p).sort().join() === "endsAt,startsAt"));
@@ -81,6 +102,7 @@ export async function run({ base, db }) {
     check("WO11159-8 overlapping request still refused server-side", refuse.status === 409 && /already booked/i.test(refuse.json?.message ?? ""), `${refuse.status} ${refuse.json?.message}`);
     const quote = await rider.req("POST", "/api/rent/quote", { carId, startsAt: overlapFrom, endsAt: overlapTo, dateOfBirth: "1990-01-01" });
     check("WO11159-9 quote says unavailable for overlap", quote.json?.available === false, JSON.stringify(quote.json));
+    check("WO11159-9a quote rental total is $40.00 for one day", quote.json?.quote?.rentalTotal === 40 && quote.json?.quote?.deposit === 200, JSON.stringify(quote.json?.quote));
 
     section("Driver assignment hold counts like a rental hold");
     const assignStart = inDays(40);
@@ -100,7 +122,16 @@ export async function run({ base, db }) {
     const hidden = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, { status: "hidden" });
     check("WO11159-10 hidden car not listed", hidden.status === 200 && !(await rider.req("GET", "/api/rent/cars")).json?.some((c) => c.id === carId));
   } finally {
-    for (const id of carIds) await db.query("DELETE FROM rental_bookings WHERE car_id=$1", [id]).catch(() => {});
-    for (const id of carIds) await db.query("DELETE FROM rental_cars WHERE id=$1", [id]).catch(() => {});
+    for (const id of carIds) {
+      await db.query("DELETE FROM driver_car_assignments WHERE car_id=$1", [id]).catch(() => {});
+      await db.query("DELETE FROM rental_bookings WHERE car_id=$1", [id]).catch(() => {});
+      await db.query("DELETE FROM rental_cars WHERE id=$1", [id]).catch(() => {});
+    }
+    if (stripeBefore) {
+      await db.query(
+        "UPDATE users SET stripe_customer_id=$2, stripe_payment_method_id=$3 WHERE id=$1",
+        [FIXTURES.rider.id, stripeBefore.stripe_customer_id, stripeBefore.stripe_payment_method_id],
+      ).catch(() => {});
+    }
   }
 }

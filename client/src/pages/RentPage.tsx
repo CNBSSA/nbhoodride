@@ -18,7 +18,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags, useStripeConfig } from "@/hooks/useStripeConfig";
 import { BRAND } from "@shared/branding";
-import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, money, type RentalBookingStatus } from "@shared/rental";
+import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, bookedPeriodsOverlappingWindow, money, type RentalBookingStatus } from "@shared/rental";
 
 interface PublicCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string;
@@ -130,9 +130,21 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
               <p className="font-semibold">{money(car.dailyPrice)}<span className="text-xs font-normal text-muted-foreground">/day</span></p>
             </div>
             <p className="text-xs text-muted-foreground">Deposit {money(car.deposit)} held · {car.milesPerDay > 0 ? `${car.milesPerDay} miles a day, then ${money(car.extraMileFee)} a mile` : "unlimited miles"} · pick up at {car.pickupAddress ?? "the PG Ride lot"}</p>
-            {car.bookedForWindow === true && (
-              <p className="text-sm text-amber-700 dark:text-amber-500" data-testid={`tag-rent-car-booked-${car.id}`}>Booked for these dates — try other days before or after.</p>
-            )}
+            {car.bookedForWindow === true && (() => {
+              const shown = fromIso && toIso
+                ? bookedPeriodsOverlappingWindow(car.bookedPeriods ?? [], { startsAt: fromIso, endsAt: toIso })
+                : (car.bookedPeriods ?? []);
+              return (
+                <div className="space-y-1">
+                  <p className="text-sm text-amber-700 dark:text-amber-500" data-testid={`tag-rent-car-booked-${car.id}`}>Booked for these dates — try other days before or after.</p>
+                  {shown.map((p) => (
+                    <p key={`${p.startsAt}-${p.endsAt}`} className="text-sm text-amber-800 dark:text-amber-400" data-testid={`text-rent-car-booked-period-${car.id}`}>
+                      {when(p.startsAt)} – {when(p.endsAt)}
+                    </p>
+                  ))}
+                </div>
+              );
+            })()}
             {car.bookedForWindow === true
               ? null
               : open === car.id

@@ -203,8 +203,9 @@ export function publicListedCar(
   car: RentalCar,
   holds: Array<{ startsAt: Date; endsAt: Date }>,
   window?: { startsAt: Date; endsAt: Date },
+  now: Date = new Date(),
 ) {
-  const bookedPeriods = rentalBookedPeriods(holds);
+  const bookedPeriods = rentalBookedPeriods(holds, now);
   const base = { ...publicCar(car), bookedPeriods };
   if (!window) return base;
   return { ...base, bookedForWindow: rentalBookedForWindow(holds, window) };
@@ -233,7 +234,7 @@ export async function listAvailableCars(window?: { startsAt: Date; endsAt: Date 
   for (const car of cars) {
     if (qualificationProblems(car, now).length) continue;
     const held = await holdingBookings(car.id);
-    out.push(publicListedCar(car, held, window));
+    out.push(publicListedCar(car, held, window, now));
   }
   return out;
 }

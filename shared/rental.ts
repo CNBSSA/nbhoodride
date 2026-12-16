@@ -198,11 +198,28 @@ export function rentalsOverlap(a: { startsAt: Date | string; endsAt: Date | stri
 export type PublicBookedPeriod = { startsAt: string; endsAt: string };
 
 /** Holding stays as public browse periods — dates only, never booking or assignment ids. */
-export function rentalBookedPeriods(holds: Array<{ startsAt: Date | string; endsAt: Date | string }>): PublicBookedPeriod[] {
-  return holds.map((h) => ({
-    startsAt: new Date(h.startsAt).toISOString(),
-    endsAt: new Date(h.endsAt).toISOString(),
-  }));
+export function rentalBookedPeriods(
+  holds: Array<{ startsAt: Date | string; endsAt: Date | string }>,
+  now: Date = new Date(),
+): PublicBookedPeriod[] {
+  const cutoff = now.getTime();
+  return holds
+    .filter((h) => new Date(h.endsAt).getTime() > cutoff)
+    .map((h) => ({
+      startsAt: new Date(h.startsAt).toISOString(),
+      endsAt: new Date(h.endsAt).toISOString(),
+    }))
+    .sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+}
+
+/** Booked periods that overlap the renter's chosen collect/return window (browse dates). */
+export function bookedPeriodsOverlappingWindow(
+  periods: PublicBookedPeriod[],
+  window: { startsAt: Date | string; endsAt: Date | string },
+): PublicBookedPeriod[] {
+  const ws = new Date(window.startsAt).getTime();
+  const we = new Date(window.endsAt).getTime();
+  return periods.filter((p) => new Date(p.startsAt).getTime() < we && new Date(p.endsAt).getTime() > ws);
 }
 
 export function rentalBookedForWindow(
