@@ -3,7 +3,7 @@ import { Session, check, section, FIXTURES, tinyPng, tinyPdf } from "./harness.m
 const REVIEW_PROBLEM = "PG Ride has not checked the papers yet.";
 const executablePath = process.env.PW_CHROMIUM_PATH || undefined;
 
-/** WO #11157 — private owner edit doorway, prefilled form, PATCH save. Funnel #836 verdict 7756767387. */
+/** WO #11157 — private owner edit doorway, prefilled form, PATCH save. Funnel #836 verdict 7757133079. */
 
 const RENTAL_CAR_SNAP_SQL =
   "SELECT status, owner_user_id, review_status, review_note, license_plate, color FROM rental_cars WHERE id=$1";
@@ -14,13 +14,16 @@ async function snapRentalCar(db, carId) {
   return row;
 }
 
-async function restoreRentalCar(db, carId, snap) {
+const RESTORE_GREEN_LABEL = "snapshot restore green: rental_cars row matches snap";
+
+async function restoreRentalCar(db, carId, snap, restoreTally) {
+  restoreTally.expected += 1;
   await db.query(
     `UPDATE rental_cars SET status=$2, owner_user_id=$3, review_status=$4, review_note=$5, license_plate=$6, color=$7, updated_at=NOW() WHERE id=$1`,
     [carId, snap.status, snap.owner_user_id, snap.review_status, snap.review_note, snap.license_plate, snap.color],
   );
   const after = await snapRentalCar(db, carId);
-  check("snapshot restore green: rental_cars row matches snap", JSON.stringify(after) === JSON.stringify(snap), JSON.stringify({ after, snap }));
+  if (check(RESTORE_GREEN_LABEL, JSON.stringify(after) === JSON.stringify(snap), JSON.stringify({ after, snap }))) restoreTally.passed += 1;
 }
 
 async function assertAppliedMutation(db, carId, expected, note) {
@@ -60,8 +63,21 @@ function createMutationCaseTracker() {
   };
 }
 
+async function clickPatchStatus(page, testid, note) {
+  const sel = `[data-testid="${testid}"]`;
+  const [resp] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === "PATCH" && r.url().includes("/api/rent/my-cars/"), { timeout: 15_000 }),
+    page.click(sel),
+  ]);
+  const json = await resp.json().catch(() => ({}));
+  check(`${note}: PATCH HTTP status`, resp.status() === 200, String(resp.status()));
+  check(`${note}: response status field`, typeof json.status === "string", JSON.stringify(json));
+  return json;
+}
+
 export async function run({ base, db }) {
   const mut = createMutationCaseTracker();
+  const restoreTally = { expected: 0, passed: 0 };
   const admin = new Session(base);
   await admin.login(FIXTURES.admin.email);
   const owner = new Session(base);
@@ -172,7 +188,7 @@ export async function run({ base, db }) {
     const ownerLost = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { color: "Red" });
     mut.mcheck("FAIL ownership: real owner gets 404 while car is temporarily reassigned", ownerLost.status === 404, JSON.stringify(ownerLost.json));
     mut.end();
-    await restoreRentalCar(db, carId, ownSnap);
+    await restoreRentalCar(db, carId, ownSnap, restoreTally);
     const ownerBack = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { color: "Silver" });
     check("ownership restored: owner patch succeeds again", ownerBack.status === 200);
     check("a stranger cannot edit the owner's car", (await stranger.req("PATCH", `/api/rent/my-cars/${carId}`, { dailyPrice: 1 })).status === 404);
@@ -196,17 +212,21 @@ export async function run({ base, db }) {
     const doorSnap = await snapRentalCar(db, carId);
     mut.begin("doorway", ["FAIL doorway: listed car is not hidden"]);
     const listPatch = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "listed" });
-    check("PATCH list succeeds on approved car", listPatch.status === 200 && listPatch.json?.status === "listed", JSON.stringify(listPatch.json));
+    check("doorway list PATCH HTTP status", listPatch.status === 200, JSON.stringify(listPatch.json));
+    check("doorway list PATCH response status listed", listPatch.json?.status === "listed", JSON.stringify(listPatch.json));
     await assertAppliedMutation(db, carId, { status: "listed" }, "doorway-list");
     const listedGet = (await owner.req("GET", "/api/rent/my-cars")).json?.cars?.find((c) => c.id === carId);
     mut.mcheck("FAIL doorway: listed car is not hidden", listedGet?.status === "listed", JSON.stringify(listedGet?.status));
     mut.end();
-    await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "hidden" });
-    await restoreRentalCar(db, carId, doorSnap);
+    const hidePatch = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "hidden" });
+    check("doorway hide PATCH HTTP status", hidePatch.status === 200, JSON.stringify(hidePatch.json));
+    check("doorway hide PATCH response status hidden", hidePatch.json?.status === "hidden", JSON.stringify(hidePatch.json));
+    await restoreRentalCar(db, carId, doorSnap, restoreTally);
 
     section("Mutation: pending-review return on reviewed-field change");
     mut.begin("pending-review", ["FAIL pending-review: reviewed-field change returns car to pending"]);
     const replate = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { licensePlate: "WO11158" });
+    check("pending-review replate PATCH HTTP status", replate.status === 200, JSON.stringify(replate.json));
     await assertAppliedMutation(db, carId, { review_status: "pending", review_note: null, license_plate: "WO11158" }, "pending-review-replate");
     mut.mcheck(
       "FAIL pending-review: reviewed-field change returns car to pending",
@@ -216,8 +236,16 @@ export async function run({ base, db }) {
     mut.end();
 
     section("UI: title doorway, edit SAVE, prefill, list/hide neighbour (browser)");
-    await admin.req("POST", `/api/admin/rental/cars/${carId}/review`, { decision: "approve" });
-    await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { licensePlate: "WO11157", color: "Blue" });
+    const approveAfterPending = await admin.req("POST", `/api/admin/rental/cars/${carId}/review`, { decision: "approve" });
+    check("re-approve after pending-review mutation: HTTP status", approveAfterPending.status === 200, JSON.stringify(approveAfterPending.json));
+    const plateRestore = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { licensePlate: "WO11157" });
+    check("restore plate PATCH HTTP status", plateRestore.status === 200, JSON.stringify(plateRestore.json));
+    check("restore plate returns pending review", plateRestore.json?.reviewStatus === "pending" && plateRestore.json?.reviewNote === null, JSON.stringify(plateRestore.json));
+    const approvePlate = await admin.req("POST", `/api/admin/rental/cars/${carId}/review`, { decision: "approve" });
+    check("re-approve after plate restore: HTTP status", approvePlate.status === 200, JSON.stringify(approvePlate.json));
+    const colorPrep = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { color: "Blue" });
+    check("colour prep PATCH HTTP status", colorPrep.status === 200, JSON.stringify(colorPrep.json));
+    check("colour prep leaves review approved", colorPrep.json?.reviewStatus === "approved" && colorPrep.json?.color === "Blue", JSON.stringify(colorPrep.json));
     let chromium;
     try {
       ({ chromium } = await import("playwright"));
@@ -294,20 +322,27 @@ export async function run({ base, db }) {
           await page.click('[data-testid="button-owner-add-car"]');
           return n === 1;
         })());
-        check("list/hide controls: exercised via production PATCH in mutation doorway (browser does not click List/Take off the list)", true);
         const uiListSnap = await snapRentalCar(db, carId);
-        await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "listed" });
-        await page.reload({ waitUntil: "domcontentloaded" });
-        await page.click('[data-testid="button-rent-tab-cars"]');
-        await page.waitForSelector(`[data-testid="card-owner-car-${carId}"]`);
+        await page.waitForSelector(`[data-testid="button-owner-list-car-${carId}"]`);
+        const listedJson = await clickPatchStatus(page, `button-owner-list-car-${carId}`, "browser List for rent");
+        check("browser list response status listed", listedJson.status === "listed", JSON.stringify(listedJson));
         await page.waitForSelector(`[data-testid="button-owner-hide-car-${carId}"]`);
         check(
-          "listed neighbour hides Edit doorway after reload",
+          "listed neighbour hides Edit doorway",
           (await page.locator(`[data-testid="button-owner-edit-car-${carId}"]`).count()) === 0 &&
             (await page.locator(`[data-testid="button-owner-hide-car-${carId}"]`).count()) === 1,
         );
-        await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "hidden" });
-        await restoreRentalCar(db, carId, uiListSnap);
+        await page.click(`[data-testid="button-owner-open-car-${carId}"]`);
+        check("title doorway does not open edit while listed", (await page.locator(`[data-testid="form-owner-car-edit-${carId}"]`).count()) === 0);
+        const hiddenJson = await clickPatchStatus(page, `button-owner-hide-car-${carId}`, "browser Take off the list");
+        check("browser hide response status hidden", hiddenJson.status === "hidden", JSON.stringify(hiddenJson));
+        await page.waitForSelector(`[data-testid="button-owner-edit-car-${carId}"]`);
+        check(
+          "hidden again shows Edit doorway and title opener",
+          (await page.locator(`[data-testid="button-owner-edit-car-${carId}"]`).count()) === 1 &&
+            (await page.locator(`[data-testid="button-owner-open-car-${carId}"]`).count()) === 1,
+        );
+        await restoreRentalCar(db, carId, uiListSnap, restoreTally);
         await page.reload({ waitUntil: "domcontentloaded" });
         await page.click('[data-testid="button-rent-tab-cars"]');
         await page.waitForSelector(`[data-testid="button-owner-edit-car-${carId}"]`);
@@ -334,6 +369,11 @@ export async function run({ base, db }) {
     check("collected booking money is $111.10 to the cent (2 days x $55.55)", rt === "111.10", rt);
     const blocked = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { make: "Honda" });
     check("reviewed-field edit is refused while the car is out", blocked.status === 409 && /out on a rental/.test(blocked.json?.message ?? ""), JSON.stringify(blocked.json));
+    check(
+      "snapshot restore green passed count",
+      restoreTally.passed === restoreTally.expected,
+      `expected ${restoreTally.expected} passed ${restoreTally.passed}`,
+    );
   } finally {
     await cleanup();
   }

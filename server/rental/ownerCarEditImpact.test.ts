@@ -1,6 +1,6 @@
 /**
  * WO #11157 impact map — one named regression check per embedder (funnel #836
- * verdict 7756767387). Integration behaviour lives in journey 59; these pin pure
+ * verdict 7757133079). Integration behaviour lives in journey 59; these pin pure
  * rules and wiring that every door shares. No production data is written.
  */
 import { readFileSync } from "node:fs";
@@ -61,6 +61,18 @@ describe("impact: carFields (cars.ts)", () => {
     expect(src).toMatch(/verifiedStorePath/);
     expect(src).toMatch(/depositProblem/);
     expect(src).toMatch(/what: "car photo"/);
+  });
+  it("createOwnerCar parses the body through carFields", () => {
+    const src = read("server/rental/owners.ts");
+    expect(src).toMatch(/createOwnerCar[\s\S]*await carFields\(body, ownerId/);
+  });
+  it("createFleetCar parses the body through carFields", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/createFleetCar[\s\S]*await carFields\(body, actorId\)/);
+  });
+  it("updateCar merges patches through carFields", () => {
+    const src = read("server/rental/cars.ts");
+    expect(src).toMatch(/updateCar[\s\S]*await carFields\(body, actorId, car/);
   });
 });
 
@@ -157,9 +169,18 @@ describe("impact: POST /api/admin/rental/cars/:id/review (reviewOwnerCar)", () =
 });
 
 describe("impact: bookings neighbour (bookings.ts → getListedCar)", () => {
-  it("booking flow loads cars through getListedCar", () => {
+  it("quoteFor loads cars through getListedCar", () => {
     const src = read("server/rental/bookings.ts");
     expect(src).toMatch(/getListedCar\(carId, now\)/);
+  });
+  it("confirmRental re-checks qualificationProblems on the car", () => {
+    const src = read("server/rental/bookings.ts");
+    expect(src).toMatch(/confirmRental[\s\S]*qualificationProblems\(car/);
+  });
+  it("collectRental only from confirmed and verifies collection photos", () => {
+    const src = read("server/rental/bookings.ts");
+    expect(src).toMatch(/collectRental[\s\S]*status !== "confirmed"/);
+    expect(src).toMatch(/collectRental[\s\S]*verifiedPhotoList/);
   });
 });
 
@@ -225,10 +246,19 @@ describe("impact: owner form fee labels (MyCars.tsx)", () => {
 });
 
 describe("impact: button registers (shipped-buttons + audit baseline)", () => {
-  it("owner edit doorway buttons are registered", () => {
+  it("owner edit doorway buttons are registered in shipped-buttons", () => {
     const { shipped } = JSON.parse(read("scripts/e2e/shipped-buttons.json")) as { shipped: string[] };
     for (const id of ["button-owner-edit-car-*", "button-owner-open-car-*", "button-owner-save-car-edit-*", "button-owner-cancel-edit-*"]) {
       expect(shipped).toContain(id);
+    }
+  });
+  it("list and hide neighbour buttons are registered in shipped-buttons and baseline", () => {
+    const { shipped } = JSON.parse(read("scripts/e2e/shipped-buttons.json")) as { shipped: string[] };
+    const baseline = JSON.parse(read("scripts/e2e/button-audit-baseline.json")) as { known: string[]; unreachable: Record<string, string> };
+    for (const id of ["button-owner-list-car-*", "button-owner-hide-car-*"]) {
+      expect(shipped).toContain(id);
+      expect(baseline.known).toContain(id);
+      expect(baseline.unreachable[id]).toMatch(/journey 59/);
     }
   });
 });
