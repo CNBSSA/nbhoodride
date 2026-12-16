@@ -116,16 +116,39 @@ export function estimateFareRoadFigures(
   return { distanceMiles, durationMinutes };
 }
 
-export function buildEstimateFareResponse(
-  body: Record<string, unknown>,
-  rates: PlatformRates,
-  promoRidesRemaining: number,
-) {
+/** Body-only checks — run before storage reads so a DB failure cannot mask a 400. */
+export function validateEstimateFareRequestBody(body: Record<string, unknown>) {
   const pickupLocation = body.pickupLocation as { lat: number; lng: number } | undefined;
   const destinationLocation = body.destinationLocation as { lat: number; lng: number } | undefined;
   if (!pickupLocation || !destinationLocation) {
     return { status: 400 as const, body: { message: "pickupLocation and destinationLocation are required" } };
   }
+  return null;
+}
+
+export function validateCalculateFareRequestBody(body: Record<string, unknown>) {
+  const { distance, duration } = body;
+  if (!distance || !duration) {
+    return { status: 400 as const, body: { message: "Distance and duration required" } };
+  }
+  const vehicleCheck = validateVehicleTypeInput(
+    (body.vehicleType ?? body.requestedVehicleType) as string | undefined,
+  );
+  if (!vehicleCheck.valid) {
+    return { status: 400 as const, body: { message: vehicleCheck.error } };
+  }
+  return null;
+}
+
+export function buildEstimateFareResponse(
+  body: Record<string, unknown>,
+  rates: PlatformRates,
+  promoRidesRemaining: number,
+) {
+  const bodyError = validateEstimateFareRequestBody(body);
+  if (bodyError) return bodyError;
+  const pickupLocation = body.pickupLocation as { lat: number; lng: number };
+  const destinationLocation = body.destinationLocation as { lat: number; lng: number };
   const { distanceMiles, durationMinutes } = estimateFareRoadFigures(pickupLocation, destinationLocation);
   const estimateVehicle = validateVehicleTypeInput(
     (body.vehicleType ?? body.requestedVehicleType) as string | undefined,
@@ -153,16 +176,12 @@ export function buildCalculateFareHandlerResponse(
   rates: PlatformRates,
   promoRidesRemaining: number,
 ) {
+  const bodyError = validateCalculateFareRequestBody(body);
+  if (bodyError) return bodyError;
   const { distance, duration } = body;
-  if (!distance || !duration) {
-    return { status: 400 as const, body: { message: "Distance and duration required" } };
-  }
   const vehicleCheck = validateVehicleTypeInput(
     (body.vehicleType ?? body.requestedVehicleType) as string | undefined,
   );
-  if (!vehicleCheck.valid) {
-    return { status: 400 as const, body: { message: vehicleCheck.error } };
-  }
   const vehicleType = vehicleCheck.type ?? "standard";
   return {
     status: 200 as const,

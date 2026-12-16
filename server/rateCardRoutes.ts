@@ -13,6 +13,8 @@ import {
   driverRateCardPutResponse,
   parseAdminRateCardBody,
   validateAdminRateCardFields,
+  validateCalculateFareRequestBody,
+  validateEstimateFareRequestBody,
 } from "./rateCardHandlers";
 
 export type RateCardStorage = {
@@ -66,6 +68,8 @@ export function registerRateCardRiderDriverRoutes(
 
   app.post("/api/rides/calculate-fare", isAuthenticated, async (req: AuthedRequest, res) => {
     try {
+      const bodyError = validateCalculateFareRequestBody(req.body);
+      if (bodyError) return res.status(bodyError.status).json(bodyError.body);
       const userId = sessionUserId(req);
       const rates = await storage.getPlatformRates();
       let promoRidesRemaining = 0;
@@ -114,6 +118,8 @@ export function registerRateCardRiderDriverRoutes(
 
   app.post("/api/rides/estimate-fare", isAuthenticated, async (req: AuthedRequest, res) => {
     try {
+      const bodyError = validateEstimateFareRequestBody(req.body);
+      if (bodyError) return res.status(bodyError.status).json(bodyError.body);
       const userId = sessionUserId(req);
       const rates = await storage.getPlatformRates();
       const rider = await storage.getUser(userId!);

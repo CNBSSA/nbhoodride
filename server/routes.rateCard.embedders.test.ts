@@ -244,6 +244,90 @@ describe("embedder: client/src/components/VehicleTypePicker.tsx (/api/fares/rate
   });
 });
 
+describe("embedder: POST /api/rides/calculate-fare validation before DB", () => {
+  it("returns 400 on missing distance even when getPlatformRates throws", async () => {
+    const storage = mockStorage();
+    (storage.getPlatformRates as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("db down"));
+    const app = rateCardApp(storage);
+    const res = await http(app, "POST", "/api/rides/calculate-fare", { duration: 10 });
+    expect(res.status).toBe(400);
+    expect(res.json.message).toBe("Distance and duration required");
+    expect(storage.getPlatformRates).not.toHaveBeenCalled();
+  });
+});
+
+describe("embedder: POST /api/rides/estimate-fare validation before DB", () => {
+  it("returns 400 on missing destination even when getPlatformRates throws", async () => {
+    const storage = mockStorage();
+    (storage.getPlatformRates as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("db down"));
+    const app = rateCardApp(storage);
+    const res = await http(app, "POST", "/api/rides/estimate-fare", {
+      pickupLocation: { lat: 38.9, lng: -76.9 },
+    });
+    expect(res.status).toBe(400);
+    expect(storage.getPlatformRates).not.toHaveBeenCalled();
+  });
+});
+
+describe("embedder: client/src/components/ActiveRideCard.tsx (/api/fares/rates)", () => {
+  it("renders rate footnote through activeRideRateFootnote (live cap from FARE_CAP_USD)", async () => {
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile(new URL("../client/src/components/ActiveRideCard.tsx", import.meta.url), "utf8");
+    expect(src).toContain("activeRideRateFootnote(fareRates)");
+    expect(src).not.toMatch(/\$100 max/);
+    const { activeRideRateFootnote } = await import("@shared/rateCardConsumer");
+    const { FARE_CAP_USD } = await import("@shared/fareCap");
+    expect(activeRideRateFootnote({ baseFare: 4, perMinuteRate: 0.3, perMileRate: 0.9, minimumFare: 7.65 })).toContain(
+      `$${FARE_CAP_USD} max`,
+    );
+  });
+});
+
+describe("embedder: client/src/pages/RiderDashboard.tsx driver cards", () => {
+  it("riderDashboardDriverCardFareBand uses live card figures and cap", async () => {
+    const { riderDashboardDriverCardFareBand } = await import("@shared/rateCardConsumer");
+    const { FARE_CAP_USD } = await import("@shared/fareCap");
+    const band = riderDashboardDriverCardFareBand(3, {
+      baseFare: 4.77,
+      perMinuteRate: 0.31,
+      perMileRate: 0.91,
+      minimumFare: 7.7,
+      surgeAdjustment: 1.25,
+    });
+    expect(band).toMatch(/^\$/);
+    expect(band).not.toContain("4.00");
+    expect(FARE_CAP_USD).toBe(100);
+  });
+});
+
+describe("embedder: client/src/components/RideReceiptModal.tsx", () => {
+  it("loads itemized receipt from GET /api/rides/:rideId/receipt only (no client fare math)", async () => {
+    const src = await import("node:fs/promises").then((fs) =>
+      fs.readFile(new URL("../client/src/components/RideReceiptModal.tsx", import.meta.url), "utf8"),
+    );
+    expect(src).toContain("/api/rides/${rideId}/receipt");
+    expect(src).not.toContain("calculate-fare");
+    expect(src).not.toContain("estimateFare(");
+  });
+});
+
+describe("embedder: client calculate-fare consumers (JoinScheduleModal, RideBookingModal, MultiStopBookingSheet, ScheduleRideModal, SharedScheduleSheet)", () => {
+  it("each component calls POST /api/rides/calculate-fare", async () => {
+    const fs = await import("node:fs/promises");
+    const paths = [
+      "../client/src/components/JoinScheduleModal.tsx",
+      "../client/src/components/RideBookingModal.tsx",
+      "../client/src/components/MultiStopBookingSheet.tsx",
+      "../client/src/components/ScheduleRideModal.tsx",
+      "../client/src/components/SharedScheduleSheet.tsx",
+    ];
+    for (const rel of paths) {
+      const src = await fs.readFile(new URL(rel, import.meta.url), "utf8");
+      expect(src, rel).toMatch(/\/api\/rides\/calculate-fare/);
+    }
+  });
+});
+
 describe("embedder: client/src/pages/AdminDashboard.tsx PricingPanel", () => {
   it("preview matches admin GET rates specimen on a 5 mi / 15 min example", () => {
     const form = {

@@ -1,5 +1,5 @@
 import { normalizeBadges } from "@shared/driverBadges";
-import { meteredGpsFareBeforeDiscounts } from "@shared/fareCap";
+import { meteredGpsFareBeforeDiscounts, meteredGpsSubtotalBeforeDiscounts } from "@shared/fareCap";
 import { DEFAULT_PLATFORM_RATES } from "@shared/platformRates";
 import {
   users,
@@ -2281,7 +2281,7 @@ export class DatabaseStorage implements IStorage {
         // Central platform rate — every ride is priced the same, set by admin.
         const rates = await this.getPlatformRates();
 
-        let fareAmount = meteredGpsFareBeforeDiscounts(rates, durationMinutes, actualDistance);
+        let fareAmount = meteredGpsSubtotalBeforeDiscounts(rates, durationMinutes, actualDistance);
 
         // This GPS-based recalculation has no idea a discount was promised at
         // booking/accept time — without reapplying it here, a group/shared-ride

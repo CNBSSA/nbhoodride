@@ -9,8 +9,8 @@ export function clampStandardSubtotal(subtotal: number, minimumFare: number): nu
   return Math.max(minimumFare, Math.min(FARE_CAP_USD, subtotal));
 }
 
-/** GPS/time metered fare before promo or rate discounts (completeRide + getRideStats). */
-export function meteredGpsFareBeforeDiscounts(
+/** GPS/time metered subtotal before promo or rate discounts — unrounded (completeRide applies discounts then rounds). */
+export function meteredGpsSubtotalBeforeDiscounts(
   rates: {
     baseFare: number;
     perMinuteRate: number;
@@ -26,5 +26,14 @@ export function meteredGpsFareBeforeDiscounts(
     rates.perMinuteRate * durationMinutes +
     rates.perMileRate * distanceMiles +
     rates.surgeAdjustment;
-  return Math.round(clampStandardSubtotal(raw, rates.minimumFare) * 100) / 100;
+  return clampStandardSubtotal(raw, rates.minimumFare);
+}
+
+/** Rounded metered fare for live stats displays (getRideStats). */
+export function meteredGpsFareBeforeDiscounts(
+  rates: Parameters<typeof meteredGpsSubtotalBeforeDiscounts>[0],
+  durationMinutes: number,
+  distanceMiles: number,
+): number {
+  return Math.round(meteredGpsSubtotalBeforeDiscounts(rates, durationMinutes, distanceMiles) * 100) / 100;
 }

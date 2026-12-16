@@ -16,6 +16,7 @@ import type { RideMessagePayload } from "@shared/rideChat";
 import { formatPassengerLabel } from "@shared/rideForFriend";
 import { DeliveryProofSheet, type DeliveryForCard } from "@/components/DeliveryProofSheet";
 import { Package } from "lucide-react";
+import { activeRideRateFootnote } from "@shared/rateCardConsumer";
 
 interface ActiveRideCardProps {
   ride: {
@@ -456,9 +457,7 @@ export function ActiveRideCard({ ride, incomingRideMessage, driverLocation }: Ac
             </div>
 
             <p className="text-xs text-muted-foreground text-center" data-testid="text-rate-card">
-              {fareRates
-                ? `Base $${Number(fareRates.baseFare).toFixed(2)} + $${Number(fareRates.perMinuteRate).toFixed(2)}/min + $${Number(fareRates.perMileRate).toFixed(2)}/mi ($${Number(fareRates.minimumFare).toFixed(2)} min, $100 max)`
-                : "One transparent rate, set by PG Ride"}
+              {fareRates ? activeRideRateFootnote(fareRates) : "One transparent rate, set by PG Ride"}
             </p>
 
             <RideChat rideId={ride.id} role="driver" incomingMessage={incomingRideMessage ?? null} />
