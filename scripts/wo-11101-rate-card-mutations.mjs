@@ -1,15 +1,57 @@
 /**
- * WO #11101 named mutation REDs — temporary one-line breaks restored after each run.
- * Prints full vitest counts (files, tests, skipped, exit) for Keith Gate 1 evidence.
+ * WO #11101 named mutation REDs — disposable one-line breaks with try/finally restore.
+ * Prints full vitest counts, SHA-256 digests, CI workflow fence, and per-mutation restore counts.
  */
+import { createHash } from "node:crypto";
 import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
-const VITEST_GLOB =
-  "shared/publicRateCard.test.ts shared/fareCap.test.ts shared/farePolicy.test.ts server/publicPages.test.ts server/publicPages.routes.test.ts server/rateCardImpact.embedders.test.ts server/commercial/jobsRateCard.test.ts";
+const VITEST_GLOB = [
+  "shared/publicRateCard.test.ts",
+  "shared/fareCap.test.ts",
+  "shared/farePolicy.test.ts",
+  "server/publicPages.test.ts",
+  "server/publicPages.routes.test.ts",
+  "server/rateCardImpact.embedders.test.ts",
+  "server/routes.rateCard.embedders.test.ts",
+  "server/calculateFareApi.test.ts",
+  "server/bookingQuote.rateCard.test.ts",
+  "server/commercial/jobsRateCard.test.ts",
+  "server/rideWorkflowService.fareCap.test.ts",
+  "server/storage.platformRates.test.ts",
+].join(" ");
+
+const JOURNEY_TESTS_STEPS = [
+  "checkout",
+  "setup-node",
+  "npm ci",
+  "npm run check:buttons-kept",
+  "npm run db:push",
+  "npm run build",
+  "npm run test:journeys",
+  "playwright install chromium webkit",
+  "npm run test:layout (chromium)",
+  "npm run test:layout (webkit)",
+  "npm run test:buttons",
+];
+
+const CI_WORKFLOWS_EIGHT = [
+  "Cleanup merged claude branches",
+  "Daily Audit Gate",
+  "Daily Reliability Agent",
+  "iOS build",
+  "Journey Tests",
+  "Production Watch",
+  "Vendor node_modules for cloud agent",
+  "Weekly Founder Backlog Reminder",
+];
+
+function digest(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
 
 function runVitest(label) {
   const cmd = `npm test -- ${VITEST_GLOB}`;
@@ -21,29 +63,55 @@ function runVitest(label) {
     exit = e.status ?? 1;
     out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
   }
-  const files = out.match(/Test Files\s+(\d+) failed(?:\s+\|\s+(\d+) passed)?\s+\((\d+)\)/);
-  const tests = out.match(/Tests\s+(\d+) failed(?:\s+\|\s+(\d+) passed)?\s+\((\d+)\)/);
+  const files =
+    out.match(/Test Files\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
+    out.match(/Test Files\s+(\d+) passed\s+\((\d+)\)/);
+  const tests =
+    out.match(/Tests\s+(\d+) failed\s+\|\s+(\d+) passed\s+\((\d+)\)/) ??
+    out.match(/Tests\s+(\d+) passed\s+\((\d+)\)/);
   const skipped = out.match(/(\d+) skipped/);
   let failedTitles = [...out.matchAll(/FAIL\s+[^\n]+›\s+(.+)/g)].map((m) => m[1].trim());
   if (failedTitles.length === 0) {
     failedTitles = [...out.matchAll(/^\s+×\s+(.+?)\s+\d+ms$/gm)].map((m) => m[1].trim());
   }
-  console.log(`\n=== mutation: ${label} ===`);
+  const fullDigest = digest(out);
+  console.log(`\n=== vitest run: ${label} ===`);
   console.log(`command: ${cmd}`);
   console.log(`exit: ${exit}`);
   if (files) {
-    console.log(
-      `test files: ${files[1] ?? 0} failed, ${files[2] ?? "0"} passed, ${files[3]} total`,
-    );
+    if (files.length === 4) {
+      console.log(`test files: ${files[1]} failed, ${files[2]} passed, ${files[3]} total`);
+    } else {
+      console.log(`test files: 0 failed, ${files[1]} passed, ${files[2]} total`);
+    }
+  } else {
+    console.log("test files: (parse failed — see raw output tail)");
   }
   if (tests) {
-    console.log(`tests: ${tests[1] ?? 0} failed, ${tests[2] ?? "0"} passed, ${tests[3]} total`);
+    if (tests.length === 4) {
+      console.log(`tests: ${tests[1]} failed, ${tests[2]} passed, ${tests[3]} total`);
+    } else {
+      console.log(`tests: 0 failed, ${tests[1]} passed, ${tests[2]} total`);
+    }
+  } else {
+    console.log("tests: (parse failed — see raw output tail)");
   }
   console.log(`skipped: ${skipped ? skipped[1] : "0"}`);
+  console.log(`output digest sha256: ${fullDigest}`);
   console.log(`failed test titles (${failedTitles.length}):`);
   for (const t of failedTitles) console.log(`  - ${t}`);
-  return { exit, failedTitles };
+  if (failedTitles.length === 0 && exit !== 0) {
+    console.log("raw tail:\n" + out.split("\n").slice(-40).join("\n"));
+  }
+  return { exit, failedTitles, digest: fullDigest, out };
 }
+
+console.log("=== CI fence (local is NOT CI; none of the below were run in this script) ===");
+console.log(`GitHub Actions workflows (API lists ${CI_WORKFLOWS_EIGHT.length}, repo checkout has 7 yaml files):`);
+for (const name of CI_WORKFLOWS_EIGHT) console.log(`  - ${name}`);
+console.log("Journey Tests workflow steps (from .github/workflows/journey-tests.yml):");
+for (const step of JOURNEY_TESTS_STEPS) console.log(`  - ${step}`);
+console.log("Status: 0/0/0 check-runs on branch — not green, not waived.");
 
 const mutations = [
   {
@@ -84,33 +152,46 @@ const mutations = [
     },
     expectExit: 1,
   },
+  {
+    id: "(e) calculate-fare API bypasses estimateFare totals",
+    path: "server/calculateFareApi.ts",
+    apply(src) {
+      return src.replace("total: estimate.total,", "total: 999,");
+    },
+    expectExit: 1,
+  },
 ];
 
 const originals = new Map(
   mutations.map((m) => [`${root}${m.path}`, readFileSync(`${root}${m.path}`, "utf8")]),
 );
 
-let restored = 0;
+let restoredFileCount = 0;
 for (const m of mutations) {
   const full = `${root}${m.path}`;
   const original = originals.get(full);
-  const mutated = m.apply(original);
-  if (mutated === original) {
-    console.error(`mutation ${m.id} made no change — abort`);
-    process.exit(2);
+  let mutated = original;
+  try {
+    mutated = m.apply(original);
+    if (mutated === original) {
+      console.error(`mutation ${m.id} made no change — abort`);
+      process.exit(2);
+    }
+    writeFileSync(full, mutated);
+    const result = runVitest(m.id);
+    if (result.exit === 0) {
+      console.error(`mutation ${m.id} did not RED (exit 0)`);
+      process.exit(2);
+    }
+    console.log(`mutation ${m.id} restored: 1 file (${m.path})`);
+    restoredFileCount += 1;
+  } finally {
+    writeFileSync(full, original);
   }
-  writeFileSync(full, mutated);
-  const result = runVitest(m.id);
-  writeFileSync(full, original);
-  restored += 1;
-  if (result.exit === 0) {
-    console.error(`mutation ${m.id} did not RED (exit 0)`);
-    process.exit(2);
-  }
-  console.log(`restored: ${m.path}`);
 }
 
-console.log(`\nmutations run: ${mutations.length}, files restored: ${restored}`);
+console.log(`\nmutations run: ${mutations.length}, per-mutation files restored: ${restoredFileCount} (each 1)`);
 console.log("post-restore sanity:");
-const clean = runVitest("(e) post-restore clean");
+const clean = runVitest("(f) post-restore clean");
+console.log(`aggregate restored file writes: ${restoredFileCount} mutation passes + 1 final restore per file in finally`);
 process.exit(clean.exit === 0 ? 0 : 3);

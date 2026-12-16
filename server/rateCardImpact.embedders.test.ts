@@ -1,31 +1,42 @@
-import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { welcomePromoRateCardPhrase, WELCOME_CREDIT } from "@shared/farePolicy";
+import { DEFAULT_PLATFORM_RATES, mergePlatformRates } from "@shared/platformRates";
+import {
+  PUBLIC_RATE_CARD_TABLE_TESTID,
+  publicRateCardSectionHtml,
+  standardFareFormulaSentence,
+} from "@shared/publicRateCard";
 import { vehicleFareRuleSentence } from "@shared/vehicleTypes";
 import { estimateFare } from "./rideWorkflowService";
-import { mergePlatformRates } from "@shared/platformRates";
-import { standardFareFormulaSentence } from "@shared/publicRateCard";
+import { loadCommercialQuoteRates } from "./commercial/jobs";
+import { renderAboutPage, resolveAboutPlatformRates, PUBLIC_RATE_CARD_CACHE_CONTROL } from "./publicPages";
+import { buildCalculateFareResponse } from "./calculateFareApi";
+
+const mockGetPlatformRatesBooking = vi.hoisted(() => vi.fn());
+vi.mock("./storage", () => ({
+  storage: { getPlatformRates: (...args: unknown[]) => mockGetPlatformRatesBooking(...args) },
+}));
+import { priceBooking } from "./bookingQuote";
 
 /**
- * WO #11101 impact map — one regression per embedder (ungrouped), discovered by repo search.
- * Trial balance / s86(4) LPFF/Fidelity Fund: N/A (display-only; no ledger postings in this work).
+ * WO #11101 impact map — one executed regression per embedder (ungrouped).
+ * Trial balance / s86(4) LPFF/Fidelity Fund: N/A (display-only; no ledger postings).
  */
 
+const esc = (s: string) => s;
+
 describe("embedder: shared/publicRateCard.ts publicRateCardSectionHtml", () => {
-  it("regression covered in shared/publicRateCard.test.ts", () => {
-    expect(readFileSync(new URL("../shared/publicRateCard.ts", import.meta.url), "utf8")).toContain(
-      "publicRateCardSectionHtml",
-    );
+  it("renders live table test id and figures", () => {
+    const html = publicRateCardSectionHtml({ baseFare: 4.77, perMileRate: 0.9123 }, esc);
+    expect(html).toContain(PUBLIC_RATE_CARD_TABLE_TESTID);
+    expect(html).toContain("$4.77");
   });
 });
 
 describe("embedder: shared/publicRateCard.ts standardFareFormulaSentence", () => {
-  it("uses welcomePromoRateCardPhrase not a hardcoded promo literal in source", () => {
+  it("uses welcomePromoRateCardPhrase in executed sentence", () => {
     const sentence = standardFareFormulaSentence(mergePlatformRates({}));
     expect(sentence).toContain(welcomePromoRateCardPhrase());
-    const src = readFileSync(new URL("../shared/publicRateCard.ts", import.meta.url), "utf8");
-    expect(src).toContain("welcomePromoRateCardPhrase()");
-    expect(src).not.toMatch(/up to \$5 off/);
   });
 });
 
@@ -38,30 +49,50 @@ describe("embedder: shared/publicRateCard.ts vehicleFareRuleSentence in live sec
 });
 
 describe("embedder: server/publicPages.ts renderAboutPage", () => {
-  it("regression covered in server/publicPages.test.ts", () => {
-    expect(readFileSync(new URL("./publicPages.ts", import.meta.url), "utf8")).toContain("renderAboutPage");
+  it("embeds dynamic rate card table", () => {
+    const html = renderAboutPage({ ...DEFAULT_PLATFORM_RATES, baseFare: 4.44 });
+    expect(html).toContain(PUBLIC_RATE_CARD_TABLE_TESTID);
+    expect(html).toContain("$4.44");
   });
 });
 
 describe("embedder: server/publicPages.ts resolveAboutPlatformRates", () => {
-  it("regression covered in server/publicPages.test.ts", () => {
-    expect(readFileSync(new URL("./publicPages.ts", import.meta.url), "utf8")).toContain(
-      "resolveAboutPlatformRates",
-    );
+  it("returns unavailable when getPlatformRates throws", async () => {
+    mockGetPlatformRatesBooking.mockRejectedValueOnce(new Error("db down"));
+    const resolved = await resolveAboutPlatformRates();
+    expect(resolved.availability).toBe("unavailable");
   });
 });
 
 describe("embedder: server/bookingQuote.ts priceBooking", () => {
-  it("regression covered in server/bookingQuote.rateCard.test.ts", () => {
-    expect(readFileSync(new URL("./bookingQuote.ts", import.meta.url), "utf8")).toContain("getPlatformRates");
+  it("prices through getPlatformRates and estimateFare", async () => {
+    const rates = mergePlatformRates({ baseFare: 4.77, perMileRate: 0.91, perMinuteRate: 0.31, minimumFare: 7.7 });
+    mockGetPlatformRatesBooking.mockResolvedValueOnce(rates);
+    const miles = 6.2;
+    const minutes = 18;
+    const priced = await priceBooking({
+      door: "impact-map",
+      userId: "user-test",
+      points: [
+        { lat: 38.9, lng: -76.85, address: "A" },
+        { lat: 38.95, lng: -76.9, address: "B" },
+      ],
+      appFare: null,
+      appMiles: miles,
+      appMinutes: minutes,
+      vehicleType: "standard",
+    });
+    const expected = estimateFare(miles, minutes, { rates, vehicleType: "standard" }).total;
+    expect(Number(priced.fare)).toBe(expected);
   });
 });
 
 describe("embedder: server/commercial/jobs.ts loadCommercialQuoteRates", () => {
-  it("regression covered in server/commercial/jobsRateCard.test.ts", () => {
-    expect(readFileSync(new URL("./commercial/jobs.ts", import.meta.url), "utf8")).toContain(
-      "loadCommercialQuoteRates",
-    );
+  it("merges platform rates onto delivery tariff defaults", async () => {
+    const rates = await loadCommercialQuoteRates({
+      getPlatformRates: async () => mergePlatformRates({ baseFare: 9.99 }),
+    });
+    expect(rates.baseFare).toBe(9.99);
   });
 });
 
@@ -82,60 +113,36 @@ describe("embedder: server/rideWorkflowService.ts estimateFare shared discount",
   });
 });
 
-describe("embedder: server/storage.ts getPlatformRates", () => {
-  it("regression path used by every booking door", () => {
-    expect(readFileSync(new URL("./storage.ts", import.meta.url), "utf8")).toContain("async getPlatformRates");
+describe("embedder: server/calculateFareApi.ts POST /api/rides/calculate-fare", () => {
+  it("matches journey 61 specimen quote", () => {
+    const specimen = mergePlatformRates({
+      minimumFare: 7.7,
+      baseFare: 4.77,
+      perMileRate: 0.9123,
+      perMinuteRate: 0.3107,
+      surgeAdjustment: 1.25,
+    });
+    expect(buildCalculateFareResponse(6.2, 18, "standard", specimen, 0).total).toBe(17.27);
   });
 });
 
-describe("embedder: server/routes.ts POST /api/rides/calculate-fare", () => {
-  it("loads storage.getPlatformRates inside the handler", () => {
-    const src = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
-    const start = src.indexOf("app.post('/api/rides/calculate-fare'");
-    expect(start).toBeGreaterThan(0);
-    const chunk = src.slice(start, start + 2500);
-    expect(chunk).toContain("getPlatformRates");
-  });
-});
-
-describe("embedder: server/routes.ts GET /api/fares/rates vehicleRule", () => {
-  it("returns vehicleFareRuleSentence with the live card", () => {
-    const src = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
-    const start = src.indexOf("app.get('/api/fares/rates'");
-    expect(start).toBeGreaterThan(0);
-    const chunk = src.slice(start, start + 400);
-    expect(chunk).toContain("vehicleFareRuleSentence");
-    expect(chunk).toContain("getPlatformRates");
-  });
-});
-
-describe("embedder: server/routes.ts GET /api/admin/rate-card", () => {
-  it("returns card and rates from storage", () => {
-    const src = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
-    expect(src).toMatch(/app\.get\('\/api\/admin\/rate-card'[\s\S]*?getPlatformRates/);
-  });
-});
-
-describe("embedder: client/src/components/VehicleTypePicker.tsx vehicleFareRuleSentence", () => {
-  it("picker reads vehicleRule from API or falls back to sentence", () => {
-    const src = readFileSync(new URL("../client/src/components/VehicleTypePicker.tsx", import.meta.url), "utf8");
-    expect(src).toContain("vehicleFareRuleSentence");
-  });
-});
-
-describe("embedder: scripts/vitest-setup.mjs fake DATABASE_URL", () => {
-  it("sets disposable DB URL and session secret for every vitest run", () => {
-    const src = readFileSync(new URL("../scripts/vitest-setup.mjs", import.meta.url), "utf8");
-    expect(src).toContain("DATABASE_URL");
-    expect(src).toContain("SESSION_SECRET");
+describe("embedder: scripts/vitest-setup.mjs", () => {
+  it("DATABASE_URL and SESSION_SECRET are set for vitest", () => {
+    expect(process.env.DATABASE_URL).toMatch(/^postgresql:\/\//);
+    expect(process.env.SESSION_SECRET?.length).toBeGreaterThan(0);
   });
 });
 
 describe("embedder: scripts/e2e/61-public-rate-card.journey.mjs", () => {
-  it("journey 61 (not 60 — reserved on wo-11159) exercises public pages and calculate-fare", () => {
-    const src = readFileSync(new URL("../scripts/e2e/61-public-rate-card.journey.mjs", import.meta.url), "utf8");
-    expect(src).toContain("journey 61");
-    expect(src).not.toContain("journey 60");
-    expect(src).toContain("/api/rides/calculate-fare");
+  it("exports an async run hook for the journey harness", async () => {
+    const mod = await import("../scripts/e2e/61-public-rate-card.journey.mjs");
+    expect(typeof mod.run).toBe("function");
+    expect(mod.run.length).toBe(1);
+  });
+});
+
+describe("embedder: server/publicPages.ts cache headers", () => {
+  it("PUBLIC_RATE_CARD_CACHE_CONTROL is no-cache must-revalidate", () => {
+    expect(PUBLIC_RATE_CARD_CACHE_CONTROL).toBe("no-cache, must-revalidate");
   });
 });

@@ -162,6 +162,8 @@ import {
   ACCEPTANCE_TIMEOUT_SECONDS,
   MAX_ASSIGNMENT_ATTEMPTS,
 } from "./rideWorkflowService";
+import { buildCalculateFareResponse } from "./calculateFareApi";
+import { FARE_CAP_USD } from "@shared/fareCap";
 import { opsAlert, formatOpsAlert } from "./telegramOps";
 import { riderAlert, setRiderAlertRecorder } from "./riderAlerts";
 import { reportError, errorReportingEnabled, flushErrorReports, droppedReports } from "./errorReporting";
@@ -6909,59 +6911,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!vehicleCheck.valid) return res.status(400).json({ message: vehicleCheck.error });
       const vehicleType = vehicleCheck.type ?? "standard";
 
-      // Central platform rate — one price app-wide, regardless of driver.
       const rates = await storage.getPlatformRates();
 
-      const baseFare = rates.baseFare;
-      const timeCharge = rates.perMinuteRate * duration;
-      const distanceCharge = rates.perMileRate * distance;
-      const surgeAdjustment = rates.surgeAdjustment;
-      const subtotal = baseFare + timeCharge + distanceCharge + surgeAdjustment;
-      const standardTotal = Math.max(rates.minimumFare, Math.min(100, subtotal));
-      // Vehicle class (shared/vehicleTypes.ts): XL and SUV multiply the
-      // standard fare; the $100 cap still applies.
-      const vehicleMultiplier = vehicleFareMultiplier(vehicleType, rates);
-      const total = Math.min(100, Math.round(standardTotal * vehicleMultiplier * 100) / 100);
-      const vehicleAdjustment = Math.round((total - standardTotal) * 100) / 100;
-      
-      // Check if rider has promo rides remaining
-      let promoDiscount = 0;
       let promoRidesRemaining = 0;
       if (userId) {
         try {
           const rider = await storage.getUser(userId);
           promoRidesRemaining = rider?.promoRidesRemaining ?? 0;
-          if (promoRidesRemaining > 0) {
-            promoDiscount = Math.min(5, total);
-          }
         } catch { /* non-critical */ }
       }
 
-      res.json({
-        baseFare: parseFloat(baseFare.toFixed(2)),
-        timeCharge: parseFloat(timeCharge.toFixed(2)),
-        distanceCharge: parseFloat(distanceCharge.toFixed(2)),
-        surgeAdjustment: parseFloat(surgeAdjustment.toFixed(2)),
-        subtotal: parseFloat(subtotal.toFixed(2)),
-        total: parseFloat(total.toFixed(2)),
-        promoDiscount: parseFloat(promoDiscount.toFixed(2)),
-        promoRidesRemaining,
-        totalAfterPromo: parseFloat(Math.max(0, total - promoDiscount).toFixed(2)),
-        vehicleType,
-        vehicleMultiplier,
-        vehicleAdjustment,
-        standardTotal: parseFloat(standardTotal.toFixed(2)),
-        rates: {
-          minimumFare: rates.minimumFare,
-          baseFare: rates.baseFare,
-          perMinuteRate: rates.perMinuteRate,
-          perMileRate: rates.perMileRate,
-          surgeAdjustment: rates.surgeAdjustment,
-          xlMultiplier: rates.xlMultiplier,
-          suvMultiplier: rates.suvMultiplier,
-        },
-        formula: `Base $${rates.baseFare.toFixed(2)} + ($${rates.perMinuteRate}/min × ${duration} min) + ($${rates.perMileRate}/mi × ${distance} mi)${vehicleMultiplier !== 1 ? ` × ${formatMultiplier(vehicleMultiplier)} ${VEHICLE_LABELS[vehicleType]}` : ""}`
-      });
+      res.json(
+        buildCalculateFareResponse(Number(distance), Number(duration), vehicleType, rates, promoRidesRemaining),
+      );
     } catch (error) {
       console.error("Error calculating fare:", error);
       res.status(500).json({ message: "Failed to calculate fare" });
@@ -7171,8 +7133,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // money invariants: minimumFare can't exceed the hard $100 per-ride cap, and
       // surgeAdjustment may be negative so an app-wide flat discount is possible.
       const bounds: Record<string, { min: number; max: number }> = {
-        minimumFare: { min: 0, max: 100 },
-        baseFare: { min: 0, max: 100 },
+        minimumFare: { min: 0, max: FARE_CAP_USD },
+        baseFare: { min: 0, max: FARE_CAP_USD },
         perMileRate: { min: 0, max: 50 },
         perMinuteRate: { min: 0, max: 20 },
         surgeAdjustment: { min: -50, max: 50 },
