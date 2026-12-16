@@ -330,4 +330,18 @@ Decisions, credentials, or approvals only you can provide. Agent prepares; you f
 - **Blocked on decision** → Track B; agent documents options only
 - **Green `npm run check` + `npm test`** → Post-engagement audit pass for that PR
 
+### WO #11155 Super Admin Setup CSRF — Post-implementation audit (2026-12-16)
+
+| Gate | Result |
+|------|--------|
+| Exact base | `f7419f74` develop; main `1f2a12ee`; branch `wo-11155` only (no PR) |
+| Reproduce | Proven: setup page POST lacked `X-CSRF-Token` → 403 `csrfFailed` |
+| `npm test` | Pass — 691 (was 672; +19 CSRF/setup seam tests) |
+| `npm run check` | tsc blocked locally: `@sentry/node` absent from node_modules (registry egress); pre-existing env gap, not introduced by this WO |
+| Mutation REDs | 5/5 named FAILs then restored green (`scripts/wo-11155-mutations.mjs`) |
+| Accounting | N/A — no pricing/ledger/posting; creation `virtualCardBalance` remains `"1000.00"`; trial balance / s86(4) LPFF untouched |
+| Track B | Unchanged; no new env vars |
+
+**Delivered:** Standalone `/admin/setup` reads `csrf_token` and sends `X-CSRF-Token`. Endpoint not exempted; setup-token / complexity / authLimiter / already-exists guards unchanged. Funnel CNBSSA/work-orders #839; register row 37.
+
 *Update this file at the end of every autonomous engagement.*
