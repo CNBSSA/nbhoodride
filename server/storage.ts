@@ -1,4 +1,5 @@
 import { normalizeBadges } from "@shared/driverBadges";
+import { meteredGpsFareBeforeDiscounts } from "@shared/fareCap";
 import { DEFAULT_PLATFORM_RATES } from "@shared/platformRates";
 import {
   users,
@@ -2280,11 +2281,7 @@ export class DatabaseStorage implements IStorage {
         // Central platform rate — every ride is priced the same, set by admin.
         const rates = await this.getPlatformRates();
 
-        const baseFare = rates.baseFare;
-        const timeCharge = rates.perMinuteRate * durationMinutes;
-        const distanceCharge = rates.perMileRate * actualDistance;
-        let fareAmount = baseFare + timeCharge + distanceCharge + rates.surgeAdjustment;
-        fareAmount = Math.max(rates.minimumFare, Math.min(100, fareAmount));
+        let fareAmount = meteredGpsFareBeforeDiscounts(rates, durationMinutes, actualDistance);
 
         // This GPS-based recalculation has no idea a discount was promised at
         // booking/accept time — without reapplying it here, a group/shared-ride
@@ -3422,13 +3419,7 @@ export class DatabaseStorage implements IStorage {
     // Central platform rate — one price app-wide, set by admin.
     const rates = await this.getPlatformRates();
 
-    const baseFare = rates.baseFare;
-    const timeCharge = rates.perMinuteRate * duration;
-    const distanceCharge = rates.perMileRate * distance;
-    let estimatedFare = baseFare + timeCharge + distanceCharge + rates.surgeAdjustment;
-
-    estimatedFare = Math.max(rates.minimumFare, Math.min(100, estimatedFare));
-    estimatedFare = Math.round(estimatedFare * 100) / 100;
+    const estimatedFare = meteredGpsFareBeforeDiscounts(rates, duration, distance);
 
     return {
       distance,

@@ -1,187 +1,262 @@
-import { describe, expect, it } from "vitest";
+import express, { type Request, type Response, type NextFunction } from "express";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import { FARE_CAP_USD } from "@shared/fareCap";
 import { WELCOME_CREDIT } from "@shared/farePolicy";
-import { DEFAULT_PLATFORM_RATES, mergePlatformRates } from "@shared/platformRates";
-import { buildRideReceipt } from "@shared/rideReceipt";
-import { vehicleFareRuleSentence } from "@shared/vehicleTypes";
+import { mergePlatformRates } from "@shared/platformRates";
+import { adminPricingPreviewFare, vehiclePickerFareRuleLine } from "@shared/rateCardConsumer";
+import { registerRateCardRoutes, type RateCardStorage } from "./rateCardRoutes";
+import { DRIVER_RATE_CARD_CENTRALLY_SET_MESSAGE, estimateFareRoadFigures } from "./rateCardHandlers";
 import { estimateFare } from "./rideWorkflowService";
-import { buildCalculateFareResponse } from "./calculateFareApi";
 
-/** Mirrors GET /api/fares/rates and GET /api/admin/rate-card rates portion. */
-function jsonFaresRates(rates: typeof DEFAULT_PLATFORM_RATES) {
-  return { ...rates, vehicleRule: vehicleFareRuleSentence(rates) };
-}
+/**
+ * WO #11101 cure 4 item 1 — executed HTTP regressions for every rate-card route embedder (ungrouped).
+ * Trial balance / s86(4) LPFF/Fidelity Fund: N/A (no ledger postings).
+ */
 
-/** Mirrors GET /api/driver/rate-card response shape. */
-function jsonDriverRateCard(userId: string, rates: typeof DEFAULT_PLATFORM_RATES) {
+const specimen = mergePlatformRates({
+  minimumFare: 7.7,
+  baseFare: 4.77,
+  perMileRate: 0.9123,
+  perMinuteRate: 0.3107,
+  surgeAdjustment: 1.25,
+  xlMultiplier: 1.55,
+  suvMultiplier: 1.85,
+});
+
+const riderId = "rider-specimen";
+const driverId = "driver-specimen";
+const adminId = "admin-specimen";
+
+function mockStorage(): RateCardStorage {
   return {
-    driverId: userId,
-    minimumFare: rates.minimumFare.toFixed(2),
-    baseFare: rates.baseFare.toFixed(2),
-    perMinuteRate: rates.perMinuteRate.toFixed(4),
-    perMileRate: rates.perMileRate.toFixed(4),
-    surgeAdjustment: rates.surgeAdjustment.toFixed(2),
-    centrallySet: true,
+    getPlatformRates: vi.fn().mockResolvedValue(specimen),
+    getPlatformRateCard: vi.fn().mockResolvedValue({ id: "platform" }),
+    upsertPlatformRateCard: vi.fn().mockImplementation(async (patch) => ({ id: "platform", ...patch })),
+    logAdminAction: vi.fn().mockResolvedValue(undefined),
+    getRide: vi.fn(),
+    getUser: vi.fn(),
   };
 }
 
-/** Mirrors GET /api/driver/:driverId/rate-card (public lookup). */
-function jsonPublicDriverRateCard(driverId: string, rates: typeof DEFAULT_PLATFORM_RATES) {
-  return {
-    driverId,
-    minimumFare: rates.minimumFare.toFixed(2),
-    baseFare: rates.baseFare.toFixed(2),
-    perMinuteRate: rates.perMinuteRate.toFixed(4),
-    perMileRate: rates.perMileRate.toFixed(4),
-    surgeAdjustment: rates.surgeAdjustment.toFixed(2),
-    centrallySet: true,
+function authedSession(userId: string) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    (req as any).session = { userId };
+    next();
   };
 }
 
-/** Mirrors PUT /api/admin/rate-card minimumFare/baseFare upper bound check. */
-function adminRateFieldRejected(field: string, value: number): boolean {
-  const bounds: Record<string, { min: number; max: number }> = {
-    minimumFare: { min: 0, max: FARE_CAP_USD },
-    baseFare: { min: 0, max: FARE_CAP_USD },
-    perMileRate: { min: 0, max: 50 },
-    perMinuteRate: { min: 0, max: 20 },
-    surgeAdjustment: { min: -50, max: 50 },
-    xlMultiplier: { min: 1, max: 5 },
-    suvMultiplier: { min: 1, max: 5 },
+function adminSession(user: { id: string; isAdmin?: boolean; isSuperAdmin?: boolean }) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    (req as any).session = { userId: user.id };
+    (req as any).adminUser = { id: user.id, isAdmin: true, isSuperAdmin: user.isSuperAdmin };
+    next();
   };
-  const b = bounds[field];
-  if (!b) return false;
-  return !Number.isFinite(value) || value < b.min || value > b.max;
 }
 
-describe("embedder: server/routes.ts POST /api/rides/estimate-fare", () => {
-  it("quotes through estimateFare with storage rates and promo count", () => {
-    const rates = mergePlatformRates({
-      baseFare: 4.77,
-      perMileRate: 0.9123,
-      perMinuteRate: 0.3107,
-      minimumFare: 7.7,
-      surgeAdjustment: 1.25,
+function rateCardApp(storage: RateCardStorage, sessionUser = riderId) {
+  const app = express();
+  app.use(express.json());
+  registerRateCardRoutes(app, { storage, walletEnabled: false }, {
+    isAuthenticated: authedSession(sessionUser),
+    isAdminOrSessionAuth: adminSession({ id: adminId, isAdmin: true }),
+  });
+  return app;
+}
+
+async function http(
+  app: express.Express,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; json: any }> {
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
     });
-    const miles = 6.2;
-    const minutes = 18;
-    const estimate = estimateFare(miles, minutes, { rates, vehicleType: "standard", promoRidesRemaining: 2 });
-    expect(estimate.total).toBe(17.27);
-    expect(estimate.promoDiscount).toBe(WELCOME_CREDIT);
-    expect(estimate.totalAfterDiscounts).toBe(12.27);
+    const json = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
+    return { status: res.status, json };
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+  }
+}
+
+describe("embedder: POST /api/rides/estimate-fare (server/routes.ts via rateCardRoutes)", () => {
+  it("quotes through live storage rates and promo count", async () => {
+    const storage = mockStorage();
+    (storage.getUser as ReturnType<typeof vi.fn>).mockResolvedValue({ promoRidesRemaining: 2 });
+    const app = rateCardApp(storage);
+    const pickup = { lat: 38.98, lng: -76.84 };
+    const destination = { lat: 38.9, lng: -76.95 };
+    const { distanceMiles, durationMinutes } = estimateFareRoadFigures(pickup, destination);
+    const res = await http(app, "POST", "/api/rides/estimate-fare", {
+      pickupLocation: pickup,
+      destinationLocation: destination,
+    });
+    expect(res.status).toBe(200);
+    const expected = estimateFare(distanceMiles, durationMinutes, {
+      rates: specimen,
+      vehicleType: "standard",
+      promoRidesRemaining: 2,
+    });
+    expect(res.json.total).toBe(expected.total);
+    expect(res.json.promoDiscount).toBe(WELCOME_CREDIT);
+    expect(res.json.totalAfterDiscounts).toBe(expected.totalAfterDiscounts);
   });
 });
 
-describe("embedder: server/routes.ts POST /api/rides/calculate-fare", () => {
-  it("uses buildCalculateFareResponse (estimateFare path)", () => {
-    const rates = mergePlatformRates();
-    const viaApi = buildCalculateFareResponse(6.2, 18, "standard", rates, 0);
-    const direct = estimateFare(6.2, 18, { rates, vehicleType: "standard" });
-    expect(viaApi.total).toBe(direct.total);
+describe("embedder: POST /api/rides/calculate-fare", () => {
+  it("returns buildCalculateFareResponse totals from mounted route", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "POST", "/api/rides/calculate-fare", {
+      distance: 6.2,
+      duration: 18,
+      vehicleType: "standard",
+    });
+    expect(res.status).toBe(200);
+    const direct = estimateFare(6.2, 18, { rates: specimen, vehicleType: "standard" });
+    expect(res.json.total).toBe(direct.total);
+    expect(res.json.total).toBe(17.27);
   });
 });
 
-describe("embedder: server/routes.ts GET /api/rides/:rideId/receipt", () => {
-  it("buildRideReceipt receives live platform rates", () => {
-    const rates = mergePlatformRates({ baseFare: 4.77, perMileRate: 0.9, perMinuteRate: 0.3, minimumFare: 7.65 });
-    const receipt = buildRideReceipt(
-      {
-        id: "r1",
-        status: "completed",
-        estimatedFare: "17.27",
-        actualFare: "17.27",
-        paymentMethod: "card",
-        paymentStatus: "paid_card",
-        distance: "6.2",
-        duration: 18,
-        promoDiscountApplied: "0",
-        tipAmount: "0",
-        pickupLocation: { address: "A" },
-        destinationLocation: { address: "B" },
-        completedAt: new Date().toISOString(),
-      } as any,
-      "Alex D.",
-      { walletEnabled: false, rates },
-    );
-    expect(receipt.totalCharged).toBe(17.27);
-    expect(receipt.baseFare).toBe(4.77);
+describe("embedder: GET /api/rides/:rideId/receipt", () => {
+  it("builds receipt from storage ride + platform rates", async () => {
+    const storage = mockStorage();
+    (storage.getRide as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "ride-r1",
+      riderId,
+      driverId,
+      status: "completed",
+      estimatedFare: "17.27",
+      actualFare: "17.27",
+      paymentMethod: "card",
+      paymentStatus: "paid_card",
+      distance: "6.2",
+      duration: 18,
+      promoDiscountApplied: "0",
+      tipAmount: "0",
+      pickupLocation: { address: "A" },
+      destinationLocation: { address: "B" },
+      completedAt: new Date().toISOString(),
+    });
+    (storage.getUser as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => {
+      if (id === riderId) return { id: riderId };
+      if (id === driverId) return { id: driverId, firstName: "Alex", lastName: "Driver" };
+      return undefined;
+    });
+    const app = rateCardApp(storage);
+    const res = await http(app, "GET", "/api/rides/ride-r1/receipt");
+    expect(res.status).toBe(200);
+    expect(res.json.totalCharged).toBe(17.27);
+    expect(res.json.baseFare).toBe(4.77);
   });
 });
 
-describe("embedder: server/routes.ts GET /api/fares/rates", () => {
-  it("returns vehicleRule from the live card", () => {
-    const rates = mergePlatformRates({ xlMultiplier: 1.55, suvMultiplier: 1.85 });
-    const body = jsonFaresRates(rates);
-    expect(body.vehicleRule).toContain("1.55×");
-    expect(body.vehicleRule).toContain("1.85×");
-    expect(body.baseFare).toBe(rates.baseFare);
+describe("embedder: GET /api/fares/rates", () => {
+  it("returns vehicleRule and live figures", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "GET", "/api/fares/rates");
+    expect(res.status).toBe(200);
+    expect(res.json.vehicleRule).toContain("1.55×");
+    expect(res.json.vehicleRule).toContain("1.85×");
+    expect(res.json.baseFare).toBe(specimen.baseFare);
   });
 });
 
-describe("embedder: server/routes.ts GET /api/driver/rate-card", () => {
-  it("formats centrally set platform rates for the signed-in driver", () => {
-    const rates = mergePlatformRates({ perMileRate: 0.9123 });
-    const body = jsonDriverRateCard("driver-1", rates);
-    expect(body.perMileRate).toBe("0.9123");
-    expect(body.centrallySet).toBe(true);
+describe("embedder: GET /api/driver/rate-card", () => {
+  it("formats centrally set platform rates for the signed-in driver", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage, driverId);
+    const res = await http(app, "GET", "/api/driver/rate-card");
+    expect(res.status).toBe(200);
+    expect(res.json.driverId).toBe(driverId);
+    expect(res.json.perMileRate).toBe("0.9123");
+    expect(res.json.centrallySet).toBe(true);
   });
 });
 
-describe("embedder: server/routes.ts GET /api/driver/:driverId/rate-card", () => {
-  it("public lookup uses the same central figures", () => {
-    const rates = DEFAULT_PLATFORM_RATES;
-    const body = jsonPublicDriverRateCard("any-driver", rates);
-    expect(body.baseFare).toBe(rates.baseFare.toFixed(2));
-    expect(body.centrallySet).toBe(true);
+describe("embedder: PUT /api/driver/rate-card", () => {
+  it("returns 403 because fares are centrally set", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage, driverId);
+    const res = await http(app, "PUT", "/api/driver/rate-card", { baseFare: "9" });
+    expect(res.status).toBe(403);
+    expect(res.json.message).toBe(DRIVER_RATE_CARD_CENTRALLY_SET_MESSAGE);
   });
 });
 
-describe("embedder: server/routes.ts GET /api/admin/rate-card", () => {
-  it("admin payload pairs card row with merged rates", () => {
-    const rates = mergePlatformRates({ surgeAdjustment: 1.25 });
-    const adminBody = { card: { id: "platform" }, rates };
-    expect(adminBody.rates.surgeAdjustment).toBe(1.25);
-    expect(jsonFaresRates(adminBody.rates).vehicleRule).toContain("SUV");
+describe("embedder: GET /api/driver/:driverId/rate-card", () => {
+  it("public lookup uses central figures", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "GET", "/api/driver/public-driver-1/rate-card");
+    expect(res.status).toBe(200);
+    expect(res.json.driverId).toBe("public-driver-1");
+    expect(res.json.baseFare).toBe(specimen.baseFare.toFixed(2));
+    expect(res.json.centrallySet).toBe(true);
   });
 });
 
-describe("embedder: server/routes.ts PUT /api/admin/rate-card", () => {
-  it("rejects minimumFare above FARE_CAP_USD", () => {
-    expect(adminRateFieldRejected("minimumFare", FARE_CAP_USD + 0.01)).toBe(true);
-    expect(adminRateFieldRejected("minimumFare", FARE_CAP_USD)).toBe(false);
-  });
-
-  it("accepts surge adjustment within bounds", () => {
-    expect(adminRateFieldRejected("surgeAdjustment", -50)).toBe(false);
-    expect(adminRateFieldRejected("surgeAdjustment", 50)).toBe(false);
-    expect(adminRateFieldRejected("surgeAdjustment", 51)).toBe(true);
-  });
-});
-
-describe("embedder: server/storage.ts completeRide metered pricing getPlatformRates", () => {
-  it("uses the same fare cap figure as FARE_CAP_USD when capping GPS metered subtotals", () => {
-    const rates = mergePlatformRates({ baseFare: 90, perMileRate: 3, perMinuteRate: 1, minimumFare: 7 });
-    const metered = estimateFare(20, 40, { rates, vehicleType: "standard" }).subtotal;
-    const legacyStorageCap = Math.max(rates.minimumFare, Math.min(100, metered));
-    expect(legacyStorageCap).toBe(FARE_CAP_USD);
+describe("embedder: GET /api/admin/rate-card", () => {
+  it("returns card row with merged rates from storage", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "GET", "/api/admin/rate-card");
+    expect(res.status).toBe(200);
+    expect(res.json.card.id).toBe("platform");
+    expect(res.json.rates.surgeAdjustment).toBe(1.25);
+    expect(res.json.rates.xlMultiplier).toBe(1.55);
   });
 });
 
-describe("embedder: server/storage.ts getRideStats getPlatformRates", () => {
-  it("matches estimateFare cap on in-progress stats estimates", () => {
-    const rates = mergePlatformRates({ baseFare: 4.77, perMileRate: 0.9123, perMinuteRate: 0.3107, minimumFare: 7.7, surgeAdjustment: 1.25 });
-    const viaEstimate = estimateFare(6.2, 18, { rates, vehicleType: "standard" }).total;
-    const subtotal = rates.baseFare + rates.perMileRate * 6.2 + rates.perMinuteRate * 18 + rates.surgeAdjustment;
-    const viaGetRideStatsFormula = Math.round(Math.max(rates.minimumFare, Math.min(100, subtotal)) * 100) / 100;
-    expect(viaGetRideStatsFormula).toBe(viaEstimate);
-    expect(viaEstimate).toBe(17.27);
+describe("embedder: PUT /api/admin/rate-card", () => {
+  it("rejects minimumFare above FARE_CAP_USD", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "PUT", "/api/admin/rate-card", {
+      minimumFare: String(FARE_CAP_USD + 0.01),
+    });
+    expect(res.status).toBe(400);
+    expect(res.json.message).toContain(String(FARE_CAP_USD));
+  });
+
+  it("accepts surge adjustment within bounds and persists via storage", async () => {
+    const storage = mockStorage();
+    const app = rateCardApp(storage);
+    const res = await http(app, "PUT", "/api/admin/rate-card", { surgeAdjustment: "2.00" });
+    expect(res.status).toBe(200);
+    expect(storage.upsertPlatformRateCard).toHaveBeenCalled();
+    expect(storage.logAdminAction).toHaveBeenCalled();
   });
 });
 
-describe("embedder: client/src/components/VehicleTypePicker.tsx vehicleRule", () => {
-  it("falls back to vehicleFareRuleSentence when API rates omit vehicleRule", () => {
-    const rates = mergePlatformRates({ xlMultiplier: 1.55, suvMultiplier: 1.85 });
-    const pickerLine = rates?.vehicleRule ?? vehicleFareRuleSentence(rates ?? {});
-    expect(pickerLine).toContain("1.55×");
+describe("embedder: client/src/components/VehicleTypePicker.tsx (/api/fares/rates)", () => {
+  it("uses vehiclePickerFareRuleLine on API payload", () => {
+    const body = { ...specimen, vehicleRule: "XL 1.55× · SUV 1.85×" };
+    expect(vehiclePickerFareRuleLine(body)).toContain("1.55×");
+    expect(vehiclePickerFareRuleLine({ xlMultiplier: 1.55, suvMultiplier: 1.85 })).toContain("1.55×");
+  });
+});
+
+describe("embedder: client/src/pages/AdminDashboard.tsx PricingPanel", () => {
+  it("preview matches admin GET rates specimen on a 5 mi / 15 min example", () => {
+    const form = {
+      baseFare: String(specimen.baseFare),
+      perMileRate: String(specimen.perMileRate),
+      perMinuteRate: String(specimen.perMinuteRate),
+      minimumFare: String(specimen.minimumFare),
+      surgeAdjustment: String(specimen.surgeAdjustment),
+      xlMultiplier: String(specimen.xlMultiplier),
+      suvMultiplier: String(specimen.suvMultiplier),
+    };
+    const preview = adminPricingPreviewFare(form);
+    const raw = specimen.baseFare + specimen.perMileRate * 5 + specimen.perMinuteRate * 15 + specimen.surgeAdjustment;
+    expect(preview).toBe(Math.max(raw, specimen.minimumFare).toFixed(2));
   });
 });

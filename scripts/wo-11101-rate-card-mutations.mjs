@@ -17,6 +17,7 @@ const VITEST_GLOB = [
   "server/publicPages.routes.test.ts",
   "server/rateCardImpact.embedders.test.ts",
   "server/routes.rateCard.embedders.test.ts",
+  "server/storage.meteredFareCap.test.ts",
   "server/calculateFareApi.test.ts",
   "server/bookingQuote.rateCard.test.ts",
   "server/commercial/jobsRateCard.test.ts",
@@ -167,6 +168,7 @@ const originals = new Map(
 );
 
 let restoredFileCount = 0;
+let failure = null;
 for (const m of mutations) {
   const full = `${root}${m.path}`;
   const original = originals.get(full);
@@ -174,20 +176,36 @@ for (const m of mutations) {
   try {
     mutated = m.apply(original);
     if (mutated === original) {
-      console.error(`mutation ${m.id} made no change — abort`);
-      process.exit(2);
+      throw new Error(`mutation ${m.id} made no change`);
     }
     writeFileSync(full, mutated);
+    const mutatedDigest = digest(mutated);
+    console.log(`\n=== mutation ${m.id} ===`);
+    console.log(`mutated file: ${m.path}`);
+    console.log(`mutated sha256: ${mutatedDigest}`);
     const result = runVitest(m.id);
     if (result.exit === 0) {
-      console.error(`mutation ${m.id} did not RED (exit 0)`);
-      process.exit(2);
+      throw new Error(`mutation ${m.id} did not RED (exit 0)`);
     }
-    console.log(`mutation ${m.id} restored: 1 file (${m.path})`);
     restoredFileCount += 1;
+    console.log(`mutation ${m.id} restored green after finally: pending (per-mutation vitest exit ${result.exit})`);
+  } catch (err) {
+    failure = err;
   } finally {
     writeFileSync(full, original);
+    const restoredDigest = digest(original);
+    console.log(`restored sha256 (${m.path}): ${restoredDigest}`);
+    const green = runVitest(`${m.id} — restored`);
+    console.log(
+      `per-mutation restored green: test files exit ${green.exit}, digest ${green.digest}`,
+    );
+    if (failure) break;
   }
+}
+
+if (failure) {
+  console.error(String(failure.message ?? failure));
+  process.exit(2);
 }
 
 console.log(`\nmutations run: ${mutations.length}, per-mutation files restored: ${restoredFileCount} (each 1)`);
