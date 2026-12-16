@@ -5,9 +5,8 @@ import { Session, check, section, FIXTURES, serverLog, tinyPng, tinyPdf } from "
  * at least four distinct car photos and all four papers. Server is authoritative;
  * refusal must not insert or page ops. Fleet car creation is unchanged.
  *
- * Full-suite safe: log assertions use byte offsets into the single server log
- * (journey 32 also emits "A private car to check") and match alert text to the
- * specimen plate where a complete send must page.
+ * opsAlert is fire-and-forget: refusal checks poll a fresh log slice after a
+ * bounded quiet window; the complete-car check polls the live log to deadline.
  */
 export async function run({ base, db, server }) {
   const admin = new Session(base);
@@ -21,15 +20,22 @@ export async function run({ base, db, server }) {
 
   const markLog = () => serverLog(server).length;
   const logSince = (from) => serverLog(server).slice(from);
-  const logShowsIn = async (textFn, re) => {
-    for (let i = 0; i < 25; i++) {
-      if (re.test(textFn())) return true;
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    return false;
-  };
   const privateCheckLines = (chunk) => chunk.match(/\[ops-alert\][^\n]*🔑 A private car to check[^\n]*/g) ?? [];
   const alertsNamingPlate = (chunk, plate) => privateCheckLines(chunk).filter((line) => line.includes(plate));
+
+  /** Wait for async opsAlert lines to settle so a refusal is not judged too early. */
+  const settleOpsQuiet = (ms = 2000) => new Promise((r) => setTimeout(r, ms));
+
+  /** Poll a fresh log slice until predicate holds or deadline (complete-car alert). */
+  const waitForLog = async (from, predicate, deadlineMs = 8000) => {
+    const deadline = Date.now() + deadlineMs;
+    while (Date.now() < deadline) {
+      const chunk = logSince(from);
+      if (predicate(chunk)) return chunk;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return logSince(from);
+  };
 
   const upload = async (session, pdf = false) => {
     const up = await session.req("POST", "/api/objects/upload?store=db", {});
@@ -84,6 +90,7 @@ export async function run({ base, db, server }) {
     check("WO11156 names proof of ownership", probs.some((p) => /proof of ownership/.test(p)));
     const afterCount = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
     check("WO11156 refusal creates no car row", afterCount === beforeCount, `${beforeCount} -> ${afterCount}`);
+    await settleOpsQuiet();
     check(
       "WO11156 refusal sends no ops alert",
       privateCheckLines(logSince(logEmpty)).length === 0,
@@ -98,6 +105,7 @@ export async function run({ base, db, server }) {
       threeDup.status === 400 && /At least 4 photos/.test(threeDup.json?.problems?.join(" ") ?? ""),
       JSON.stringify(threeDup.json),
     );
+    await settleOpsQuiet();
     check("WO11156 dup attempt sends no ops alert", privateCheckLines(logSince(logDup)).length === 0);
 
     const photos = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
@@ -114,6 +122,7 @@ export async function run({ base, db, server }) {
       noReg.status === 400 && (noReg.json?.problems ?? []).some((p) => /registration card/.test(p)),
       JSON.stringify(noReg.json),
     );
+    await settleOpsQuiet();
     check("WO11156 missing registration sends no ops alert", privateCheckLines(logSince(logNoReg)).length === 0);
 
     const stranger = new Session(base);
@@ -141,6 +150,7 @@ export async function run({ base, db, server }) {
       "WO11156 foreign photo creates no car row",
       Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n) === carsBeforeForeignPhoto,
     );
+    await settleOpsQuiet();
     check("WO11156 foreign photo sends no ops alert", privateCheckLines(logSince(logForeignPhoto)).length === 0);
 
     const foreignRegPlate = `W56P${String(Date.now()).slice(-3)}`;
@@ -161,6 +171,7 @@ export async function run({ base, db, server }) {
       "WO11156 foreign paper creates no car row",
       Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n) === carsBeforeForeignPaper,
     );
+    await settleOpsQuiet();
     check("WO11156 foreign paper sends no ops alert", privateCheckLines(logSince(logForeignPaper)).length === 0);
 
     const wrongPaperPlate = `W56W${String(Date.now()).slice(-3)}`;
@@ -173,7 +184,31 @@ export async function run({ base, db, server }) {
       registrationDocUrl: "https://evil.example/not-pgride.jpg",
     });
     check("WO11156 wrong registration path refused", wrongPaper.status === 400 && /not a file PG Ride uploaded/i.test(wrongPaper.json?.message ?? ""), JSON.stringify(wrongPaper.json));
+    await settleOpsQuiet();
     check("WO11156 wrong paper sends no ops alert", privateCheckLines(logSince(logWrongPaper)).length === 0);
+
+    const pdfAsPhotoPlate = `W56Y${String(Date.now()).slice(-3)}`;
+    const logWrongType = markLog();
+    const carsBeforeWrongType = Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n);
+    const pdfPath = await upload(owner, true);
+    const threePng = [await upload(owner), await upload(owner), await upload(owner)];
+    const wrongTypePhoto = await owner.req("POST", "/api/rent/my-cars", {
+      ...bare,
+      licensePlate: pdfAsPhotoPlate,
+      photos: [...threePng, pdfPath],
+      ...papers,
+    });
+    check(
+      "WO11156 owner PDF used as car photo refused",
+      wrongTypePhoto.status === 400 && /must be a photo/i.test(wrongTypePhoto.json?.message ?? ""),
+      `${wrongTypePhoto.status} ${JSON.stringify(wrongTypePhoto.json)}`,
+    );
+    check(
+      "WO11156 wrong-type photo creates no car row",
+      Number((await db.query("SELECT COUNT(*)::int AS n FROM rental_cars WHERE owner_user_id=$1", [user.id])).rows[0].n) === carsBeforeWrongType,
+    );
+    await settleOpsQuiet();
+    check("WO11156 wrong-type photo sends no ops alert", privateCheckLines(logSince(logWrongType)).length === 0);
 
     section("Complete private specimen pending/hidden; fleet neighbour unchanged");
     const plate = `W58${String(Date.now()).slice(-4)}`;
@@ -200,10 +235,13 @@ export async function run({ base, db, server }) {
     );
     check("WO11156 complete daily price to cent", made.json?.dailyPrice === "55.00", String(made.json?.dailyPrice));
     check("WO11156 complete deposit to cent", made.json?.deposit === "250.00", String(made.json?.deposit));
-    const completeChunk = logSince(logComplete);
+    const completeChunk = await waitForLog(
+      logComplete,
+      (chunk) => alertsNamingPlate(chunk, plate).length === 1,
+    );
     check(
       "WO11156 complete car pages ops naming this plate",
-      (await logShowsIn(() => completeChunk, /🔑 A private car to check/)) && alertsNamingPlate(completeChunk, plate).length === 1,
+      /🔑 A private car to check/.test(completeChunk) && alertsNamingPlate(completeChunk, plate).length === 1,
       `alerts for plate: ${alertsNamingPlate(completeChunk, plate).length}`,
     );
 

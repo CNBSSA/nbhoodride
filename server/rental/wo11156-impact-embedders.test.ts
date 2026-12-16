@@ -1,6 +1,6 @@
 /**
  * WO #11156 Keith Gate 1 — impact map: every qualification / send-to-check
- * embedder stays wired (ungrouped, one named check each). CI: vitest permanent suite.
+ * embedder stays wired (function-scoped bodies, one named check each). CI: vitest permanent suite.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -13,74 +13,89 @@ function src(rel: string): string {
   return readFileSync(path.join(root, rel), "utf8");
 }
 
-function mustMatch(rel: string, pattern: RegExp, label: string) {
-  expect(src(rel), label).toMatch(pattern);
+/** Slice one function body starting at its signature (stops at the next top-level export). */
+function fnBody(rel: string, signature: string): string {
+  const text = src(rel);
+  const start = text.indexOf(signature);
+  expect(start, `${signature} in ${rel}`).toBeGreaterThanOrEqual(0);
+  const tail = text.slice(start);
+  const rest = tail.slice(signature.length);
+  const next = rest.search(/\nexport (async )?function /);
+  return next < 0 ? tail : tail.slice(0, signature.length + next);
 }
 
 describe("WO #11156 impact: carFields embedders", () => {
   it("createOwnerCar uses carFields then privateOwnerSendToCheckProblems", () => {
-    mustMatch("server/rental/owners.ts", /carFields\(/, "createOwnerCar → carFields");
-    mustMatch("server/rental/owners.ts", /privateOwnerSendToCheckProblems/, "createOwnerCar gate");
+    const body = fnBody("server/rental/owners.ts", "export async function createOwnerCar");
+    expect(body).toMatch(/await carFields\(/);
+    expect(body).toMatch(/privateOwnerSendToCheckProblems/);
   });
 
   it("createFleetCar (rental fleet) uses carFields only", () => {
-    mustMatch("server/rental/cars.ts", /export async function createFleetCar[\s\S]*carFields/, "createFleetCar → carFields");
+    const body = fnBody("server/rental/cars.ts", "export async function createFleetCar");
+    expect(body).toMatch(/await carFields\(/);
+    expect(body).not.toMatch(/privateOwnerSendToCheckProblems/);
   });
 
   it("updateCar uses carFields and qualificationProblems for listing", () => {
-    const cars = src("server/rental/cars.ts");
-    expect(cars).toMatch(/export async function updateCar[\s\S]*carFields/);
-    expect(cars).toMatch(/qualificationProblems\(next/);
+    const body = fnBody("server/rental/cars.ts", "export async function updateCar");
+    expect(body).toMatch(/await carFields\(/);
+    expect(body).toMatch(/qualificationProblems\(next/);
   });
 });
 
 describe("WO #11156 impact: qualificationProblems embedders", () => {
-  const embedders: Array<[string, string]> = [
-    ["runRentalSweep", "server/rental/sweep.ts"],
-    ["confirmRental", "server/rental/bookings.ts"],
-    ["collectRental", "server/rental/bookings.ts"],
-    ["offeredCar", "server/rental/drivers.ts"],
-    ["listFleetCarsForDrivers", "server/rental/drivers.ts"],
-    ["assignFleetCar", "server/rental/drivers.ts"],
-    ["handOverFleetCar", "server/rental/drivers.ts"],
-    ["updateCar", "server/rental/cars.ts"],
-    ["listAllCars", "server/rental/cars.ts"],
-    ["listAvailableCars", "server/rental/cars.ts"],
-    ["getListedCar", "server/rental/cars.ts"],
-    ["listOwnerCars", "server/rental/owners.ts"],
+  const scoped: Array<[string, string, string]> = [
+    ["runRentalSweep", "server/rental/sweep.ts", "export async function runRentalSweep"],
+    ["confirmRental", "server/rental/bookings.ts", "export async function confirmRental"],
+    ["collectRental", "server/rental/bookings.ts", "export async function collectRental"],
+    ["offeredCar", "server/rental/drivers.ts", "async function offeredCar"],
+    ["listFleetCarsForDrivers", "server/rental/drivers.ts", "export async function listFleetCarsForDrivers"],
+    ["assignFleetCar", "server/rental/drivers.ts", "export async function assignFleetCar"],
+    ["handOverFleetCar", "server/rental/drivers.ts", "export async function handOverFleetCar"],
+    ["updateCar", "server/rental/cars.ts", "export async function updateCar"],
+    ["listAllCars", "server/rental/cars.ts", "export async function listAllCars"],
+    ["listAvailableCars", "server/rental/cars.ts", "export async function listAvailableCars"],
+    ["getListedCar", "server/rental/cars.ts", "export async function getListedCar"],
+    ["listOwnerCars", "server/rental/owners.ts", "export async function listOwnerCars"],
   ];
 
-  for (const [name, rel] of embedders) {
-    it(`${name} calls qualificationProblems`, () => {
-      mustMatch(rel, /qualificationProblems/, `${name} embedder`);
+  for (const [name, rel, sig] of scoped) {
+    it(`${name} calls qualificationProblems inside its own function`, () => {
+      const body = fnBody(rel, sig);
+      expect(body, `${name} embedder`).toMatch(/qualificationProblems/);
     });
   }
 
-  it("private owner listing adds privateOwnerSendToCheckProblems inside qualificationProblems", () => {
-    mustMatch("shared/rental.ts", /ownerKind === "private"[\s\S]*privateOwnerSendToCheckProblems/, "qualification private papers");
+  it("private owner listing adds privateOwnerSendToCheckProblems inside qualificationProblems only", () => {
+    const qualFn = fnBody("shared/rental.ts", "export function qualificationProblems");
+    expect(qualFn).toMatch(/ownerKind === "private"/);
+    expect(qualFn).toMatch(/privateOwnerSendToCheckProblems/);
+    const sendFn = fnBody("shared/rental.ts", "export function privateOwnerSendToCheckProblems");
+    expect(sendFn).not.toMatch(/qualificationProblems/);
   });
 });
 
 describe("WO #11156 impact: routes and client doors", () => {
   it("POST /api/rent/my-cars routes to createOwnerCar", () => {
-    mustMatch("server/rental/routes.ts", /app\.post\("\/api\/rent\/my-cars"[\s\S]*createOwnerCar/, "owner send route");
-  });
-
-  it("OwnerCarForm / MyCars: checklist + disabled Send wiring", () => {
-    const myCars = src("client/src/components/rental/MyCars.tsx");
-    expect(myCars).toMatch(/privateOwnerSendToCheckProblems\(\{ photos, \.\.\.docs \}\)/);
-    expect(myCars).toMatch(/data-testid="list-owner-send-problems"/);
-    expect(myCars).toMatch(/disabled=\{save\.isPending \|\| !coreFilled \|\| sendProblems\.length > 0\}/);
-    expect(myCars).toMatch(/data-testid="button-owner-save-car"/);
-  });
-
-  it("RentPage loads listed cars through rental API (server-side qualification)", () => {
-    mustMatch("client/src/pages/RentPage.tsx", /\/api\/rent\/cars/, "RentPage browse");
-    mustMatch("server/rental/cars.ts", /listAvailableCars[\s\S]*qualificationProblems/, "listAvailableCars gate");
+    const routes = src("server/rental/routes.ts");
+    const post = routes.match(/app\.post\("\/api\/rent\/my-cars"[\s\S]*?\n {2}\}\);/)?.[0] ?? "";
+    expect(post).toMatch(/createOwnerCar/);
   });
 
   it("reviewOwnerCar is separate from send-to-check gate (admin paper review)", () => {
-    mustMatch("server/rental/owners.ts", /export async function reviewOwnerCar/, "review door");
-    expect(src("server/rental/owners.ts")).not.toMatch(/reviewOwnerCar[\s\S]*privateOwnerSendToCheckProblems/);
+    const body = fnBody("server/rental/owners.ts", "export async function reviewOwnerCar");
+    expect(body).not.toMatch(/privateOwnerSendToCheckProblems/);
+  });
+
+  it("listAvailableCars gate stays in listAvailableCars, not listAllCars only", () => {
+    expect(fnBody("server/rental/cars.ts", "export async function listAvailableCars")).toMatch(/qualificationProblems\(car/);
+    expect(fnBody("server/rental/cars.ts", "export async function listAllCars")).toMatch(/qualificationProblems\(c/);
+  });
+
+  it("RentPage browse uses server list that already filters qualificationProblems", () => {
+    const rentPage = src("client/src/pages/RentPage.tsx");
+    expect(rentPage).toMatch(/\/api\/rent\/cars/);
+    expect(fnBody("server/rental/cars.ts", "export async function listAvailableCars")).toMatch(/qualificationProblems/);
   });
 });

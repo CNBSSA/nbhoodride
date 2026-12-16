@@ -53,4 +53,15 @@ describe("carFields owner uploads (WO #11156)", () => {
     expect(err.message).toMatch(/not a file PG Ride uploaded/i);
     expect(selectMock).not.toHaveBeenCalled();
   });
+
+  it("owner upload with wrong content type (PDF as car photo) is 400", async () => {
+    mockObject(ownerId, "application/pdf");
+    const err = await carFields(
+      { photos: ["/api/objects/db-upload/00000000-0000-4000-8000-000000000099"] },
+      ownerId,
+    ).catch((e) => e as RentalError);
+    expect(err).toBeInstanceOf(RentalError);
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/must be a photo/i);
+  });
 });
