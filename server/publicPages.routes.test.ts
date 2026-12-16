@@ -92,5 +92,7 @@ describe("serveAbout route / (signed-out visitor)", () => {
     expect(res.status).toBe(200);
     expect(res.body).not.toContain("These are the live figures");
     expect(res.body).toContain("What we do");
+    expect(res.body).not.toContain("1.5×");
+    expect(res.body).not.toContain("$4.00");
   });
 });

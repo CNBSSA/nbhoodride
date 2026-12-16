@@ -15,6 +15,7 @@
  */
 
 import { db } from "./db";
+import { WELCOME_CREDIT } from "@shared/farePolicy";
 import { freeCancelWindowOpen } from "@shared/groupRatePolicy";
 import {
   rides,
@@ -311,7 +312,7 @@ export function estimateFare(
   const vehicleAdjustment = round2(total - standardTotal);
 
   const promoDiscount =
-    (options.promoRidesRemaining ?? 0) > 0 ? Math.min(5, total) : 0;
+    (options.promoRidesRemaining ?? 0) > 0 ? Math.min(WELCOME_CREDIT, total) : 0;
 
   const sharedDiscountPct = options.wantsSharedRide
     ? (options.sharedDiscountPct ?? 30)

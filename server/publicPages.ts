@@ -26,6 +26,7 @@ import { DEFAULT_PLATFORM_RATES, mergePlatformRates, type PlatformRates } from "
 import {
   publicRateCardSectionHtml,
   publicRateCardUnavailableSectionHtml,
+  VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE,
 } from "@shared/publicRateCard";
 import { vehicleFareRuleSentence } from "@shared/vehicleTypes";
 import { storage } from "./storage";
@@ -110,7 +111,10 @@ function normalizeAboutInput(input: RenderAboutInput = {}): AboutRateCardResolut
 
 export function renderAboutPage(platformRatesInput: RenderAboutInput = {}): string {
   const resolved = normalizeAboutInput(platformRatesInput);
-  const vehicleRuleRates = resolved.availability === "live" ? resolved.rates : DEFAULT_PLATFORM_RATES;
+  const howItWorksVehicleLine =
+    resolved.availability === "live"
+      ? esc(vehicleFareRuleSentence(resolved.rates))
+      : esc(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE);
   const rateCardSection =
     resolved.availability === "live"
       ? publicRateCardSectionHtml(resolved.rates, esc)
@@ -192,7 +196,7 @@ ${PAGE_CSS}
     <section>
       <h2>How it works</h2>
       <div class="cards">
-        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${esc(vehicleFareRuleSentence(vehicleRuleRates))}</p></div>
+        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${howItWorksVehicleLine}</p></div>
         <div class="card"><h3>2. Match with a driver</h3><p>A background-checked neighborhood driver accepts and picks you up.</p></div>
         <div class="card"><h3>3. Ride &amp; pay</h3><p>${rideAndPay}</p></div>
       </div>

@@ -68,6 +68,13 @@ export function resolveCompletedFare(input: ResolveFareInput): { fare: number; b
 /** The new-rider welcome credit: $5 off each of the first promo rides. */
 export const WELCOME_CREDIT = 5;
 
+/** Copy shared by estimateFare and the public rate-card formula (one promo ceiling). */
+export function welcomePromoRateCardPhrase(): string {
+  const dollars =
+    WELCOME_CREDIT % 1 === 0 ? WELCOME_CREDIT.toFixed(0) : WELCOME_CREDIT.toFixed(2);
+  return `Welcome promotions (up to $${dollars} off)`;
+}
+
 /**
  * Welcome credit to take off a ride at accept time. One promotion per ride:
  * a standing weekly-plan ride is already booked at the plan rate, so the

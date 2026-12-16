@@ -3,12 +3,17 @@
  * Figures come from the same PlatformRates object used to quote rides.
  */
 import { FARE_CAP_USD } from "./fareCap";
+import { welcomePromoRateCardPhrase } from "./farePolicy";
 import { formatUsd, formatUsdRateComponent, mergePlatformRates, type PlatformRates } from "./platformRates";
 import { vehicleFareRuleSentence } from "./vehicleTypes";
 
 export const PUBLIC_RATE_CARD_SECTION_ID = "public-rate-card";
 export const PUBLIC_RATE_CARD_TABLE_TESTID = "public-rate-card-table";
 export const PUBLIC_RATE_CARD_UNAVAILABLE_NOTE = "Fare figures are unavailable right now. Try again in a moment.";
+
+/** No card-derived multipliers when the live card is unknown (business /about pages). */
+export const VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE =
+  "XL and SUV fares use a multiplier on the standard fare; wheelchair-accessible rides cost the same as Standard. Live multipliers appear in the rate card when figures are available.";
 
 export type PublicRateCardInput = Partial<PlatformRates>;
 
@@ -36,7 +41,7 @@ export function standardFareFormulaSentence(rates: PlatformRates): string {
       ? `, plus a ${formatUsd(rates.surgeAdjustment)} adjustment`
       : "";
   const cap = fareCapPhrase();
-  return `A standard ride is priced as the base fare plus ${formatUsdRateComponent(rates.perMileRate)} per mile and ${formatUsdRateComponent(rates.perMinuteRate)} per minute${surge}, never below the ${formatUsd(rates.minimumFare)} minimum. The standard subtotal is capped at ${cap} before vehicle class; after XL or SUV multipliers the fare is capped at ${cap} again. Welcome promotions (up to $5 off) apply only after those caps.`;
+  return `A standard ride is priced as the base fare plus ${formatUsdRateComponent(rates.perMileRate)} per mile and ${formatUsdRateComponent(rates.perMinuteRate)} per minute${surge}, never below the ${formatUsd(rates.minimumFare)} minimum. The standard subtotal is capped at ${cap} before vehicle class; after XL or SUV multipliers the fare is capped at ${cap} again. ${welcomePromoRateCardPhrase()} apply only after those caps.`;
 }
 
 /**

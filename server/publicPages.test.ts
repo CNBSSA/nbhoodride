@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PUBLIC_RATE_CARD_TABLE_TESTID,
   PUBLIC_RATE_CARD_UNAVAILABLE_NOTE,
+  VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE,
 } from "@shared/publicRateCard";
 import { DEFAULT_PLATFORM_RATES } from "@shared/platformRates";
+import { formatMultiplier } from "@shared/vehicleTypes";
 
 const { mockGetPlatformRates } = vi.hoisted(() => ({
   mockGetPlatformRates: vi.fn(),
@@ -50,6 +52,17 @@ describe("renderAboutPage embedder", () => {
     expect(html).not.toContain("These are the live figures");
     expect(html).not.toContain(PUBLIC_RATE_CARD_TABLE_TESTID);
     expect(html).toContain("What we do");
+  });
+
+  it("renderAboutPage unavailable omits every card-derived multiplier and dollar rate", () => {
+    const html = renderAboutPage({ availability: "unavailable" });
+    expect(html).toContain(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE);
+    const defaultXl = formatMultiplier(DEFAULT_PLATFORM_RATES.xlMultiplier);
+    const defaultSuv = formatMultiplier(DEFAULT_PLATFORM_RATES.suvMultiplier);
+    expect(html).not.toContain(defaultXl);
+    expect(html).not.toContain(defaultSuv);
+    expect(html).not.toContain(`$${DEFAULT_PLATFORM_RATES.baseFare.toFixed(2)}`);
+    expect(html).not.toContain(`$${DEFAULT_PLATFORM_RATES.minimumFare.toFixed(2)}`);
   });
 });
 
