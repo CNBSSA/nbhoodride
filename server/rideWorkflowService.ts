@@ -36,6 +36,7 @@ import { getCountyFromCoords, driverCoversCounty } from "./countyService";
 import { storage } from "./storage";
 import { getDriverTrustContext, filterDriversByTrustPreferences } from "./agents/trust";
 import { rankDriversByTrustAndEta } from "@shared/trustScore";
+import { FARE_CAP_USD } from "@shared/fareCap";
 import { normalizeVehicleType, vehicleTypeMatches, vehicleFareMultiplier, formatMultiplier, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
 import { MAX_RIDE_ROUTE_MILES } from "@shared/bookingQuote";
 import { isAllowedPickup, isAllowedDestination, PICKUP_OUTSIDE_MD_MESSAGE, DESTINATION_OUTSIDE_AREA_MESSAGE } from "@shared/serviceArea";
@@ -302,11 +303,11 @@ export function estimateFare(
   const distanceCharge = rates.perMileRate * distanceMiles;
   const surgeAdjustment = rates.surgeAdjustment;
   const subtotal = baseFare + timeCharge + distanceCharge + surgeAdjustment;
-  const standardTotal = Math.max(rates.minimumFare, Math.min(100, subtotal));
-  // Vehicle class multiplies the standard fare; the $100 cap still applies.
+  const standardTotal = Math.max(rates.minimumFare, Math.min(FARE_CAP_USD, subtotal));
+  // Vehicle class multiplies the standard fare; the fare cap still applies.
   const vehicleType = normalizeVehicleType(options.vehicleType ?? undefined);
   const vehicleMultiplier = vehicleFareMultiplier(vehicleType, rates);
-  const total = Math.min(100, round2(standardTotal * vehicleMultiplier));
+  const total = Math.min(FARE_CAP_USD, round2(standardTotal * vehicleMultiplier));
   const vehicleAdjustment = round2(total - standardTotal);
 
   const promoDiscount =

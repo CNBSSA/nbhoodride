@@ -23,7 +23,10 @@ import { SUPPORT_CONTACTS } from "@shared/supportContacts";
 import { LEGAL_LAST_UPDATED, LEGAL_PAGES, type LegalPageKind, type LegalSection } from "@shared/legalContent";
 import { GROUP_RATE_POLICY_SENTENCE } from "@shared/groupRatePolicy";
 import { DEFAULT_PLATFORM_RATES, mergePlatformRates, type PlatformRates } from "@shared/platformRates";
-import { publicRateCardSectionHtml } from "@shared/publicRateCard";
+import {
+  publicRateCardSectionHtml,
+  publicRateCardUnavailableSectionHtml,
+} from "@shared/publicRateCard";
 import { vehicleFareRuleSentence } from "@shared/vehicleTypes";
 import { storage } from "./storage";
 import { featureFlags } from "./featureFlags";
@@ -82,13 +85,36 @@ const PAGE_CSS = `<style>
   }
 </style>`;
 
-/** Loads the live platform rate card for public pages; DB errors fall back to code defaults. */
-export async function resolveAboutPlatformRates(): Promise<PlatformRates> {
-  return storage.getPlatformRates().catch(() => DEFAULT_PLATFORM_RATES);
+export type AboutRateCardResolution =
+  | { availability: "live"; rates: PlatformRates }
+  | { availability: "unavailable" };
+
+/** Loads the live platform rate card for public pages; read failures must not show code defaults as live. */
+export async function resolveAboutPlatformRates(): Promise<AboutRateCardResolution> {
+  try {
+    return { availability: "live", rates: await storage.getPlatformRates() };
+  } catch {
+    return { availability: "unavailable" };
+  }
 }
 
-export function renderAboutPage(platformRatesInput: Partial<PlatformRates> = {}): string {
-  const platformRates = mergePlatformRates(platformRatesInput);
+/** Responses that include the dynamic rate card — no stale cached figures after an admin edit. */
+export const PUBLIC_RATE_CARD_CACHE_CONTROL = "no-cache, must-revalidate";
+
+type RenderAboutInput = Partial<PlatformRates> | AboutRateCardResolution;
+
+function normalizeAboutInput(input: RenderAboutInput = {}): AboutRateCardResolution {
+  if (input && typeof input === "object" && "availability" in input) return input;
+  return { availability: "live", rates: mergePlatformRates(input as Partial<PlatformRates>) };
+}
+
+export function renderAboutPage(platformRatesInput: RenderAboutInput = {}): string {
+  const resolved = normalizeAboutInput(platformRatesInput);
+  const vehicleRuleRates = resolved.availability === "live" ? resolved.rates : DEFAULT_PLATFORM_RATES;
+  const rateCardSection =
+    resolved.availability === "live"
+      ? publicRateCardSectionHtml(resolved.rates, esc)
+      : publicRateCardUnavailableSectionHtml(esc);
   const year = 2026; // Date.* is unavailable in some sandboxes; a static year is fine for a footer.
   // Lean mode: describe a plain per-ride card-charge rideshare — no stored-value
   // wallet ("prepaid balance"), no marketplace/driver-payout language, no
@@ -166,13 +192,13 @@ ${PAGE_CSS}
     <section>
       <h2>How it works</h2>
       <div class="cards">
-        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${esc(vehicleFareRuleSentence(platformRates))}</p></div>
+        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${esc(vehicleFareRuleSentence(vehicleRuleRates))}</p></div>
         <div class="card"><h3>2. Match with a driver</h3><p>A background-checked neighborhood driver accepts and picks you up.</p></div>
         <div class="card"><h3>3. Ride &amp; pay</h3><p>${rideAndPay}</p></div>
       </div>
     </section>
 
-    ${publicRateCardSectionHtml(platformRates, esc)}
+    ${rateCardSection}
 
     <section>
       <h2>Where we operate</h2>
@@ -499,8 +525,7 @@ export function registerPublicPages(app: Express): void {
     res
       .status(200)
       .type("html")
-      // Short cache: the rate card is loaded from the database each render.
-      .set("Cache-Control", "public, max-age=60, must-revalidate")
+      .set("Cache-Control", PUBLIC_RATE_CARD_CACHE_CONTROL)
       .send(renderAboutPage(platformRates));
   };
 

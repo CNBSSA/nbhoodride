@@ -18,6 +18,7 @@ import path from "path";
 export default defineConfig({
   test: {
     environment: "node",
+    setupFiles: ["./scripts/vitest-setup.mjs"],
     include: ["server/**/*.test.ts", "shared/**/*.test.ts", "client/src/**/*.node.test.ts", "scripts/**/*.test.mjs"],
     testTimeout: 15_000,
   },

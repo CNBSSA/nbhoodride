@@ -2,19 +2,21 @@
  * Server-rendered public copy of the live platform rate card (landing /about).
  * Figures come from the same PlatformRates object used to quote rides.
  */
-import { formatUsd, mergePlatformRates, type PlatformRates } from "./platformRates";
-import { formatMultiplier, vehicleFareRuleSentence } from "./vehicleTypes";
+import { FARE_CAP_USD } from "./fareCap";
+import { formatUsd, formatUsdRateComponent, mergePlatformRates, type PlatformRates } from "./platformRates";
+import { vehicleFareRuleSentence } from "./vehicleTypes";
 
 export const PUBLIC_RATE_CARD_SECTION_ID = "public-rate-card";
 export const PUBLIC_RATE_CARD_TABLE_TESTID = "public-rate-card-table";
+export const PUBLIC_RATE_CARD_UNAVAILABLE_NOTE = "Fare figures are unavailable right now. Try again in a moment.";
 
 export type PublicRateCardInput = Partial<PlatformRates>;
 
 export function publicRateCardRows(rates: PlatformRates): { label: string; value: string }[] {
   const rows: { label: string; value: string }[] = [
     { label: "Base fare (every ride)", value: formatUsd(rates.baseFare) },
-    { label: "Per mile", value: formatUsd(rates.perMileRate) },
-    { label: "Per minute", value: formatUsd(rates.perMinuteRate) },
+    { label: "Per mile", value: formatUsdRateComponent(rates.perMileRate) },
+    { label: "Per minute", value: formatUsdRateComponent(rates.perMinuteRate) },
     { label: "Minimum fare", value: formatUsd(rates.minimumFare) },
   ];
   if (rates.surgeAdjustment !== 0) {
@@ -23,13 +25,18 @@ export function publicRateCardRows(rates: PlatformRates): { label: string; value
   return rows;
 }
 
-/** Plain-text formula matching estimateFare (no promotions or vehicle class). */
+function fareCapPhrase(): string {
+  return formatUsd(FARE_CAP_USD);
+}
+
+/** Plain-text formula matching estimateFare (no promotions or vehicle class on the standard line). */
 export function standardFareFormulaSentence(rates: PlatformRates): string {
   const surge =
     rates.surgeAdjustment !== 0
       ? `, plus a ${formatUsd(rates.surgeAdjustment)} adjustment`
       : "";
-  return `A standard ride is priced as the base fare plus ${formatUsd(rates.perMileRate)} per mile and ${formatUsd(rates.perMinuteRate)} per minute${surge}, never below the ${formatUsd(rates.minimumFare)} minimum and never above $100.00 before vehicle class and promotions.`;
+  const cap = fareCapPhrase();
+  return `A standard ride is priced as the base fare plus ${formatUsdRateComponent(rates.perMileRate)} per mile and ${formatUsdRateComponent(rates.perMinuteRate)} per minute${surge}, never below the ${formatUsd(rates.minimumFare)} minimum. The standard subtotal is capped at ${cap} before vehicle class; after XL or SUV multipliers the fare is capped at ${cap} again. Welcome promotions (up to $5 off) apply only after those caps.`;
 }
 
 /**
@@ -63,5 +70,13 @@ export function publicRateCardSectionHtml(
           ? " There is no surge pricing — the adjustment above is zero on every ride today."
           : ` A ${esc(formatUsd(rates.surgeAdjustment))} surge adjustment is included in the formula when it is in effect.`
       }</p>
+    </section>`;
+}
+
+/** Shown when the database card cannot be read — never substitute code defaults as "live". */
+export function publicRateCardUnavailableSectionHtml(esc: (s: string) => string): string {
+  return `<section id="${PUBLIC_RATE_CARD_SECTION_ID}">
+      <h2>Fares &amp; rate card</h2>
+      <p>${esc(PUBLIC_RATE_CARD_UNAVAILABLE_NOTE)}</p>
     </section>`;
 }

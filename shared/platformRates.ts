@@ -32,3 +32,11 @@ export function formatUsd(amount: number): string {
   if (!Number.isFinite(amount)) return "—";
   return `$${amount.toFixed(2)}`;
 }
+
+/** Per-mile and per-minute figures on the rate card — full stored precision (up to 4 decimals). */
+export function formatUsdRateComponent(amount: number): string {
+  if (!Number.isFinite(amount)) return "—";
+  const fixed = amount.toFixed(4);
+  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+  return `$${trimmed}`;
+}
