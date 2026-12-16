@@ -21,8 +21,17 @@ import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
 import { MIN_PHOTOS, OWNER_PAYOUT_METHODS, RENTAL_STATUS_WORDS, money, type RentalBookingStatus } from "@shared/rental";
 
 interface OwnerCar {
-  id: string; make: string; model: string; year: number; licensePlate: string; status: string; reviewStatus: string; reviewNote: string | null;
-  dailyPrice: string; deposit: string; photos: string[]; problems: string[]; hiddenReason: string | null;
+  id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string; licensePlate: string; vin: string | null;
+  status: string; reviewStatus: string; reviewNote: string | null; dailyPrice: string; deposit: string; milesPerDay: number; extraMileFee: string; lateHourFee: string;
+  inspectionExpires: string | null; registrationExpires: string | null; insuranceExpires: string | null;
+  registrationDocUrl: string | null; insuranceDocUrl: string | null; inspectionDocUrl: string | null; ownershipDocUrl: string | null;
+  pickupLocation: { lat: number; lng: number; address: string } | null; photos: string[]; problems: string[]; hiddenReason: string | null;
+}
+
+function dateFieldValue(v: string | null | undefined) {
+  if (!v) return "";
+  const d = new Date(v);
+  return Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : "";
 }
 interface OwnerBooking {
   id: string; status: RentalBookingStatus; startsAt: string; endsAt: string; days: number; rentalTotal: string; licenceNumber: string; licenceImageUrl: string;
@@ -44,6 +53,7 @@ export function MyCars() {
   const { data, isLoading } = useQuery<{ cars: OwnerCar[]; payout: { payoutMethod: string; payoutDetails: string } | null; terms: string }>({ queryKey: ["/api/rent/my-cars"] });
   const { data: bookings } = useQuery<OwnerBooking[]>({ queryKey: ["/api/rent/my-cars/bookings"], refetchInterval: 30_000 });
   const [adding, setAdding] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [handling, setHandling] = useState<{ id: string; kind: "collect" | "return" } | null>(null);
   const refresh = () => { queryClient.invalidateQueries({ queryKey: ["/api/rent/my-cars"] }); queryClient.invalidateQueries({ queryKey: ["/api/rent/my-cars/bookings"] }); };
   const setStatus = useMutation({
@@ -70,13 +80,25 @@ export function MyCars() {
       {data?.cars.map((c) => (
         <Card key={c.id} data-testid={`card-owner-car-${c.id}`}>
           <CardContent className="p-4 space-y-1">
-            <div className="flex justify-between"><p className="font-semibold">{c.year} {c.make} {c.model} · {c.licensePlate}</p><Badge variant={c.status === "listed" ? "default" : "secondary"}>{c.status}</Badge></div>
-            <p className="text-xs text-muted-foreground">{money(c.dailyPrice)}/day · deposit {money(c.deposit)} · papers {c.reviewStatus === "approved" ? "checked" : c.reviewStatus === "rejected" ? "sent back" : "waiting for PG Ride"}</p>
-            {c.reviewNote && <p className="text-xs">PG Ride: {c.reviewNote}</p>}
-            {c.problems.length > 0 && <ul className="text-xs text-destructive list-disc pl-4">{c.problems.map((p) => <li key={p}>{p}</li>)}</ul>}
-            {c.status === "listed"
-              ? <Button size="sm" variant="outline" onClick={() => setStatus.mutate({ id: c.id, status: "hidden" })} data-testid={`button-owner-hide-car-${c.id}`}>Take off the list</Button>
-              : <Button size="sm" disabled={c.problems.length > 0 || !data?.payout} onClick={() => setStatus.mutate({ id: c.id, status: "listed" })} data-testid={`button-owner-list-car-${c.id}`}>List for rent</Button>}
+            {editingId === c.id
+              ? <OwnerCarForm car={c} onDone={() => { setEditingId(null); refresh(); }} onCancel={() => setEditingId(null)} />
+              : <>
+                  <div className="flex justify-between gap-2">
+                    <button type="button" className="font-semibold text-left hover:underline" onClick={() => c.status !== "listed" && setEditingId(c.id)} data-testid={`button-owner-open-car-${c.id}`}>{c.year} {c.make} {c.model} · {c.licensePlate}</button>
+                    <Badge variant={c.status === "listed" ? "default" : "secondary"}>{c.status}</Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{money(c.dailyPrice)}/day · deposit {money(c.deposit)} · papers {c.reviewStatus === "approved" ? "checked" : c.reviewStatus === "rejected" ? "sent back" : "waiting for PG Ride"}</p>
+                  {c.reviewNote && <p className="text-xs">PG Ride: {c.reviewNote}</p>}
+                  {c.problems.length > 0 && <ul className="text-xs text-destructive list-disc pl-4">{c.problems.map((p) => <li key={p}>{p}</li>)}</ul>}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {c.status !== "listed" && (
+                      <Button size="sm" variant="outline" onClick={() => setEditingId(c.id)} data-testid={`button-owner-edit-car-${c.id}`}>Edit car</Button>
+                    )}
+                    {c.status === "listed"
+                      ? <Button size="sm" variant="outline" onClick={() => setStatus.mutate({ id: c.id, status: "hidden" })} data-testid={`button-owner-hide-car-${c.id}`}>Take off the list</Button>
+                      : <Button size="sm" disabled={c.problems.length > 0 || !data?.payout} onClick={() => setStatus.mutate({ id: c.id, status: "listed" })} data-testid={`button-owner-list-car-${c.id}`}>List for rent</Button>}
+                  </div>
+                </>}
           </CardContent>
         </Card>
       ))}
@@ -132,23 +154,39 @@ function PayoutForm({ current, onSaved }: { current: { payoutMethod: string; pay
   );
 }
 
-function OwnerCarForm({ onDone }: { onDone: () => void }) {
+function OwnerCarForm({ car, onDone, onCancel }: { car?: OwnerCar; onDone: () => void; onCancel?: () => void }) {
   const { toast } = useToast();
-  const [f, setF] = useState({ make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", inspectionExpires: "", registrationExpires: "", insuranceExpires: "" });
-  const [docs, setDocs] = useState({ registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "" });
-  const [photos, setPhotos] = useState<string[]>([]);
-  const [address, setAddress] = useState("");
-  const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(null);
+  const editing = Boolean(car?.id);
+  const [f, setF] = useState(() => car ? {
+    make: car.make, model: car.model, year: String(car.year), color: car.color, seats: String(car.seats), vehicleType: car.vehicleType,
+    licensePlate: car.licensePlate, vin: car.vin ?? "", dailyPrice: car.dailyPrice, deposit: car.deposit, milesPerDay: String(car.milesPerDay),
+    extraMileFee: car.extraMileFee, lateHourFee: car.lateHourFee,
+    inspectionExpires: dateFieldValue(car.inspectionExpires), registrationExpires: dateFieldValue(car.registrationExpires), insuranceExpires: dateFieldValue(car.insuranceExpires),
+  } : { make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", inspectionExpires: "", registrationExpires: "", insuranceExpires: "" });
+  const [docs, setDocs] = useState(() => car ? {
+    registrationDocUrl: car.registrationDocUrl ?? "", insuranceDocUrl: car.insuranceDocUrl ?? "", inspectionDocUrl: car.inspectionDocUrl ?? "", ownershipDocUrl: car.ownershipDocUrl ?? "",
+  } : { registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "" });
+  const [photos, setPhotos] = useState<string[]>(car?.photos ?? []);
+  const [address, setAddress] = useState(car?.pickupLocation?.address ?? "");
+  const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(car?.pickupLocation ?? null);
+  const body = () => ({ ...f, ...docs, year: Number(f.year), seats: Number(f.seats), milesPerDay: Number(f.milesPerDay), photos, pickupLocation: pickup });
   const save = useMutation({
-    mutationFn: async () => (await apiRequest("POST", "/api/rent/my-cars", { ...f, ...docs, year: Number(f.year), seats: Number(f.seats), milesPerDay: Number(f.milesPerDay), photos, pickupLocation: pickup })).json(),
-    onSuccess: () => { toast({ title: "Car sent to PG Ride", description: "PG Ride checks the papers; then you can list it." }); onDone(); },
-    onError: (e: Error) => toast({ title: "Could not add the car", description: e.message, variant: "destructive" }),
+    mutationFn: async () => {
+      if (editing && car) return (await apiRequest("PATCH", `/api/rent/my-cars/${car.id}`, body())).json();
+      return (await apiRequest("POST", "/api/rent/my-cars", body())).json();
+    },
+    onSuccess: () => {
+      toast({ title: editing ? "Car saved" : "Car sent to PG Ride", description: editing ? "Your changes are on file." : "PG Ride checks the papers; then you can list it." });
+      onDone();
+    },
+    onError: (e: Error) => toast({ title: editing ? "Could not save the car" : "Could not add the car", description: e.message, variant: "destructive" }),
   });
   const field = (k: keyof typeof f, label: string, type = "text") => (
     <label className="text-xs text-muted-foreground">{label}<Input type={type} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} data-testid={`input-owner-${k}`} /></label>
   );
   return (
-    <Card data-testid="form-owner-car"><CardContent className="p-4 space-y-2">
+    <Card data-testid={editing ? `form-owner-car-edit-${car!.id}` : "form-owner-car"}><CardContent className="p-4 space-y-2">
+      {editing && onCancel && <div className="flex justify-between items-center"><p className="font-semibold text-sm">Edit your car</p><Button type="button" size="sm" variant="ghost" onClick={onCancel} data-testid={`button-owner-cancel-edit-${car!.id}`}>Close</Button></div>}
       <div className="grid grid-cols-2 gap-2">
         {field("make", "Make")}{field("model", "Model")}{field("year", "Model year", "number")}{field("color", "Colour")}
         {field("seats", "Seats incl. driver", "number")}
@@ -171,7 +209,11 @@ function OwnerCarForm({ onDone }: { onDone: () => void }) {
         <DocUpload onChange={(v) => setDocs({ ...docs, inspectionDocUrl: v })}><span data-testid="button-owner-doc-inspection">{docs.inspectionDocUrl ? "inspection certificate ✓" : "Add inspection certificate"}</span></DocUpload>
         <DocUpload onChange={(v) => setDocs({ ...docs, ownershipDocUrl: v })}><span data-testid="button-owner-doc-ownership">{docs.ownershipDocUrl ? "proof of ownership ✓" : "Add proof of ownership"}</span></DocUpload>
       </div>
-      <Button className="w-full" disabled={save.isPending || !f.make || !f.model || !f.year || !f.color || !f.licensePlate || !f.dailyPrice} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
+      {editing ? (
+        <Button className="w-full" disabled={save.isPending || !f.make || !f.model || !f.year || !f.color || !f.licensePlate || !f.dailyPrice} onClick={() => save.mutate()} data-testid={`button-owner-save-car-edit-${car!.id}`}>{save.isPending ? "Saving…" : "Save changes"}</Button>
+      ) : (
+        <Button className="w-full" disabled={save.isPending || !f.make || !f.model || !f.year || !f.color || !f.licensePlate || !f.dailyPrice} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
+      )}
     </CardContent></Card>
   );
 }
