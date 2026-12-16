@@ -20,12 +20,19 @@ describe("reviewOwnerCar approve guard (owners.ts entry path)", () => {
 
 describe("reviewOwnerCar approve guard (ownerCarQualificationBlockersForApprove)", () => {
   it("refuses approve-shaped blockers that include every missing paper line", () => {
-    const blockers = ownerCarQualificationBlockersForApprove({ ownerKind: "private", reviewStatus: "pending" }, new Date());
-    expect(blockers.length).toBeGreaterThan(0);
+    const inAYear = new Date("2027-09-27T00:00:00Z");
+    const blockers = ownerCarQualificationBlockersForApprove({
+      ownerKind: "private", reviewStatus: "pending", year: 2022, seats: 5, licensePlate: "3AB1234", vin: "1HGCM82633A004352",
+      photos: ["/a", "/b", "/c", "/d"], dailyPrice: "49.00", deposit: "200.00",
+      pickupLocation: { lat: 38.9, lng: -76.8, address: "PG Ride lot, Largo, MD" },
+      inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
+      registrationDocUrl: null, insuranceDocUrl: null, inspectionDocUrl: null, ownershipDocUrl: null,
+    }, new Date("2026-09-27T12:00:00Z"));
     expect(blockers).not.toContain(OWNER_CAR_PENDING_REVIEW_PROBLEM);
-    for (const name of ["registration card", "insurance card", "inspection certificate", "proof of ownership"]) {
-      expect(blockers.some((p) => p.includes(name))).toBe(true);
-    }
+    expect(blockers).toContain("A photo of the registration card is missing.");
+    expect(blockers).toContain("A photo of the insurance card is missing.");
+    expect(blockers).toContain("A photo of the inspection certificate is missing.");
+    expect(blockers).toContain("A photo of the proof of ownership or the owner's permission is missing.");
   });
 
   it("matches RentalError listing neighbour message shape via owners.updateCar pattern", () => {

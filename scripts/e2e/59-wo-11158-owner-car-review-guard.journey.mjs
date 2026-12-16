@@ -1,6 +1,7 @@
 /**
  * WO #11158 / Funnel #837 — private owner car review must not approve incomplete cars.
  * Disposable fictitious journey; proves POST /api/admin/rental/cars/:id/review (reviewOwnerCar).
+ * Trial balance / s86(4) LPFF / Fidelity Fund: N/A — no ledger postings in this journey.
  */
 import { Session, check, section, tinyPng, tinyPdf, FIXTURES } from "./harness.mjs";
 
@@ -11,6 +12,9 @@ export async function run({ base, db, server }) {
   const carIds = [];
   const tag = `59${Date.now().toString().slice(-6)}`;
   const email = `e2e-59-${tag}@example.com`;
+  const password = "Str0ng!Pass123";
+  const owner = new Session(base);
+  await owner.csrf();
   const upload = async (session, pdf = false) => {
     const up = await session.req("POST", "/api/objects/upload?store=db", {});
     const path = new URL(up.json?.uploadURL ?? "http://x/").pathname;
@@ -24,16 +28,16 @@ export async function run({ base, db, server }) {
   const inAYear = inDays(365);
 
   try {
-    section("Incomplete private car: approve is refused, send-back unchanged");
-    await admin.req("POST", "/api/auth/signup", {
-      email, password: "Str0ng!Pass123", firstName: "Pat", lastName: "Owner", phone: "2405550199", termsAccepted: true, privacyAccepted: true,
+    section("Owner signs up (csrf) and admin approves the person");
+    await owner.req("POST", "/api/auth/signup", {
+      email, password, firstName: "Pat", lastName: "Owner", phone: "2405550199", termsAccepted: true, privacyAccepted: true,
     });
     const { rows: [user] } = await db.query("SELECT id FROM users WHERE email=$1", [email]);
     ids.push(user.id);
     await admin.req("POST", `/api/admin/users/${user.id}/approve`, {});
-    const owner = new Session(base);
-    await owner.login(email, "Str0ng!Pass123");
+    await owner.login(email, password);
 
+    section("Incomplete private car: approve is refused, send-back unchanged");
     const bare = await owner.req("POST", "/api/rent/my-cars", {
       make: "Kia", model: "Soul", year: new Date().getUTCFullYear() - 4, color: "Red", licensePlate: `B${tag}`, dailyPrice: 45,
     });
@@ -54,7 +58,7 @@ export async function run({ base, db, server }) {
     const back = await admin.req("POST", `/api/admin/rental/cars/${bareId}/review`, { decision: "reject", note: "Need all four paper photos" });
     check("send-back works with note and hides the car", back.status === 200 && back.json?.reviewStatus === "rejected" && back.json?.status === "hidden", JSON.stringify(back.json));
 
-    section("Complete car: approve returns truthful listing state");
+    section("Complete car: truthful approve, payout gate, list with exact prices");
     const photos = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
     const papers = {
       registrationDocUrl: await upload(owner, true), insuranceDocUrl: await upload(owner), inspectionDocUrl: await upload(owner, true), ownershipDocUrl: await upload(owner, true),
@@ -66,6 +70,7 @@ export async function run({ base, db, server }) {
     });
     const fullId = full.json?.id;
     carIds.push(fullId);
+    check("created car carries $55.00 daily and $100.00 deposit", full.json?.dailyPrice === "55.00" && full.json?.deposit === "100.00", JSON.stringify({ d: full.json?.dailyPrice, dep: full.json?.deposit }));
 
     const earlyApprove = await admin.req("POST", `/api/admin/rental/cars/${fullId}/review`, { decision: "approve" });
     check(
@@ -74,14 +79,41 @@ export async function run({ base, db, server }) {
       JSON.stringify({ s: earlyApprove.status, p: earlyApprove.json?.problems, list: earlyApprove.json?.ownerCanListNow }),
     );
 
+    const listNoPayout = await owner.req("PATCH", `/api/rent/my-cars/${fullId}`, { status: "listed" });
+    check(
+      "listing before payout is refused even after papers are approved",
+      listNoPayout.status === 409 && /how you want to be paid/.test(listNoPayout.json?.message ?? ""),
+      JSON.stringify(listNoPayout.json),
+    );
+
+    const rejectFull = await admin.req("POST", `/api/admin/rental/cars/${fullId}/review`, { decision: "reject", note: "Re-check insurance glare" });
+    check("send-back on a complete car hides it and marks rejected", rejectFull.status === 200 && rejectFull.json?.reviewStatus === "rejected", JSON.stringify(rejectFull.json?.reviewStatus));
+    const listRejected = await owner.req("PATCH", `/api/rent/my-cars/${fullId}`, { status: "listed" });
+    check(
+      "a rejected complete car cannot be listed until PG Ride accepts again",
+      listRejected.status === 409 && (listRejected.json?.problems ?? []).some((p) => /could not accept the papers/.test(p)),
+      JSON.stringify(listRejected.json?.problems ?? listRejected.json),
+    );
+
     await owner.req("PUT", "/api/rent/owner-payout", { payoutMethod: "zelle", payoutDetails: email });
     const readyApprove = await admin.req("POST", `/api/admin/rental/cars/${fullId}/review`, { decision: "approve" });
-    check("re-approve on already-approved car succeeds with ownerCanListNow true", readyApprove.json?.ownerCanListNow === true, JSON.stringify(readyApprove.json));
+    check(
+      "re-approve after payout returns ownerCanListNow true with approved and hidden status cleared for listing",
+      readyApprove.status === 200 && readyApprove.json?.reviewStatus === "approved" && readyApprove.json?.ownerCanListNow === true && (readyApprove.json?.problems ?? []).length === 0,
+      JSON.stringify(readyApprove.json),
+    );
 
     const listed = await owner.req("PATCH", `/api/rent/my-cars/${fullId}`, { status: "listed" });
-    check("owner lists only when truly listable", listed.status === 200 && listed.json?.status === "listed", JSON.stringify(listed.json?.problems ?? listed.json?.status));
+    check(
+      "owner lists when qualified and still shows $55.00 / $100.00",
+      listed.status === 200 && listed.json?.status === "listed" && listed.json?.dailyPrice === "55.00" && listed.json?.deposit === "100.00",
+      JSON.stringify(listed.json?.problems ?? listed.json),
+    );
 
+    section("Wrong doors: owner 403, fleet review 404 (#11346 must not leak)");
     check("a rider cannot hit the admin review route", (await owner.req("POST", `/api/admin/rental/cars/${fullId}/review`, { decision: "approve" })).status === 403);
+    const fleetWrong = await admin.req("POST", `/api/admin/fleets/e2e-fleet/cars/${fullId}/review`, { decision: "approve" });
+    check("a private rental car is not reviewed through the fleet-car door", fleetWrong.status === 404, `${fleetWrong.status} ${fleetWrong.json?.message ?? ""}`);
   } finally {
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("DELETE FROM rental_cars WHERE id = ANY($1::varchar[])", [carIds]).catch(() => {});
