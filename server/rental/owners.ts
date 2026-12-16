@@ -12,7 +12,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import { rentalBookings, rentalCars, rentalOwnerProfiles, rentalRenters, users, walletTransactions, type RentalBooking } from "@shared/schema";
-import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerSplit, qualificationProblems } from "@shared/rental";
+import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerSplit, privateOwnerSendToCheckProblems, qualificationProblems } from "@shared/rental";
 import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
 import { riderBookingBlock } from "../rideWorkflowService";
@@ -44,6 +44,16 @@ export async function createOwnerCar(ownerId: string, body: any) {
   const missing = required.filter((k) => body?.[k] === undefined || body?.[k] === null || body?.[k] === "");
   if (missing.length) throw new RentalError(`Missing: ${missing.join(", ")}.`);
   const fields = await carFields(body, ownerId, undefined, { allowDriverRent: false });
+  const submissionProblems = privateOwnerSendToCheckProblems({
+    photos: fields.photos ?? [],
+    registrationDocUrl: fields.registrationDocUrl ?? null,
+    insuranceDocUrl: fields.insuranceDocUrl ?? null,
+    inspectionDocUrl: fields.inspectionDocUrl ?? null,
+    ownershipDocUrl: fields.ownershipDocUrl ?? null,
+  });
+  if (submissionProblems.length) {
+    throw new RentalError(submissionProblems.join(" "), 400, submissionProblems);
+  }
   const [car] = await db.insert(rentalCars).values({
     ...(fields as any), ownerKind: "private", ownerUserId: ownerId, reviewStatus: "pending", status: "hidden",
     hiddenReason: "Waiting for PG Ride to check the papers.", createdBy: ownerId, weeklyDriverRent: null,

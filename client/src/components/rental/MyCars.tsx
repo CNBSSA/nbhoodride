@@ -18,7 +18,7 @@ import { Handover, PhotoPicker, pathOf, uploadTarget } from "@/components/admin/
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
-import { MIN_PHOTOS, OWNER_PAYOUT_METHODS, RENTAL_STATUS_WORDS, money, type RentalBookingStatus } from "@shared/rental";
+import { MIN_PHOTOS, OWNER_PAYOUT_METHODS, RENTAL_STATUS_WORDS, money, privateOwnerSendToCheckProblems, type RentalBookingStatus } from "@shared/rental";
 
 interface OwnerCar {
   id: string; make: string; model: string; year: number; licensePlate: string; status: string; reviewStatus: string; reviewNote: string | null;
@@ -147,6 +147,8 @@ function OwnerCarForm({ onDone }: { onDone: () => void }) {
   const field = (k: keyof typeof f, label: string, type = "text") => (
     <label className="text-xs text-muted-foreground">{label}<Input type={type} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} data-testid={`input-owner-${k}`} /></label>
   );
+  const sendProblems = privateOwnerSendToCheckProblems({ photos, ...docs });
+  const coreFilled = Boolean(f.make && f.model && f.year && f.color && f.licensePlate && f.dailyPrice);
   return (
     <Card data-testid="form-owner-car"><CardContent className="p-4 space-y-2">
       <div className="grid grid-cols-2 gap-2">
@@ -171,7 +173,12 @@ function OwnerCarForm({ onDone }: { onDone: () => void }) {
         <DocUpload onChange={(v) => setDocs({ ...docs, inspectionDocUrl: v })}><span data-testid="button-owner-doc-inspection">{docs.inspectionDocUrl ? "inspection certificate ✓" : "Add inspection certificate"}</span></DocUpload>
         <DocUpload onChange={(v) => setDocs({ ...docs, ownershipDocUrl: v })}><span data-testid="button-owner-doc-ownership">{docs.ownershipDocUrl ? "proof of ownership ✓" : "Add proof of ownership"}</span></DocUpload>
       </div>
-      <Button className="w-full" disabled={save.isPending || !f.make || !f.model || !f.year || !f.color || !f.licensePlate || !f.dailyPrice} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
+      {sendProblems.length > 0 && (
+        <ul className="text-xs text-destructive list-disc pl-4" data-testid="list-owner-send-problems">
+          {sendProblems.map((p) => <li key={p}>{p}</li>)}
+        </ul>
+      )}
+      <Button className="w-full" disabled={save.isPending || !coreFilled || sendProblems.length > 0} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
     </CardContent></Card>
   );
 }
