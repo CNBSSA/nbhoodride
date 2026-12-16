@@ -3,7 +3,7 @@ import { Session, check, section, FIXTURES, tinyPng, tinyPdf } from "./harness.m
 const REVIEW_PROBLEM = "PG Ride has not checked the papers yet.";
 const executablePath = process.env.PW_CHROMIUM_PATH || undefined;
 
-/** WO #11157 — private owner edit doorway, prefilled form, PATCH save. Funnel #836 verdict 7757950037. */
+/** WO #11157 — private owner edit doorway, prefilled form, PATCH save. Funnel #836 verdict 7758165969. */
 
 const RENTAL_CAR_SNAP_SQL =
   "SELECT status, owner_user_id, review_status, review_note, license_plate, color FROM rental_cars WHERE id=$1";
@@ -353,8 +353,25 @@ export async function run({ base, db }) {
     }
 
     section("Collected rental still blocks reviewed-field edits");
-    await admin.req("POST", `/api/admin/rental/cars/${carId}/review`, { decision: "approve" });
-    await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "listed" });
+    const collectedApprove = await admin.req("POST", `/api/admin/rental/cars/${carId}/review`, { decision: "approve" });
+    check("collected leg admin approve HTTP status", collectedApprove.status === 200, JSON.stringify(collectedApprove.json));
+    check(
+      "collected leg admin approve reviewStatus approved",
+      collectedApprove.json?.reviewStatus === "approved",
+      JSON.stringify(collectedApprove.json),
+    );
+    check(
+      "collected leg admin approve status field",
+      typeof collectedApprove.json?.status === "string",
+      JSON.stringify(collectedApprove.json),
+    );
+    const collectedList = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "listed" });
+    check("collected leg owner list PATCH HTTP status", collectedList.status === 200, JSON.stringify(collectedList.json));
+    check(
+      "collected leg owner list PATCH response status listed",
+      collectedList.json?.status === "listed",
+      JSON.stringify(collectedList.json),
+    );
     const { rows: [renterRow] } = await db.query("SELECT id FROM users WHERE email=$1", [FIXTURES.rider.email]);
     const starts = new Date(Date.now() + 86400_000);
     const ends = new Date(Date.now() + 3 * 86400_000);

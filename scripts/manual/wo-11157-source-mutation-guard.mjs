@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WO #11157 cure 4 — temporary production source mutations outside npm test.
+ * WO #11157 cure 5 — temporary production source mutations outside npm test.
  * Snapshots exact bytes, mutates one wiring at a time, runs ownerCarEditImpact
  * vitest, parses the Tests summary (throws if missing), restores bytes from
  * the snapshot (never git checkout).
@@ -13,13 +13,19 @@ import { fileURLToPath } from "node:url";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const IMPACT_FILE = "server/rental/ownerCarEditImpact.test.ts";
 
+const RESTORED_SUMMARY = { failed: 0, passed: 42, skipped: 0, total: 42 };
+
 const CASES = [
   {
     id: "doorway",
     rel: "client/src/components/rental/MyCars.tsx",
-    apply(src) {
+    preCheck(src) {
       const needle = 'c.status !== "listed" && setEditingId(c.id)';
       if (!src.includes(needle)) throw new Error(`pre-mutation: missing ${needle}`);
+      if (src.includes("{true && (")) throw new Error("pre-mutation: doorway guard bypass marker already present");
+    },
+    apply(src) {
+      const needle = 'c.status !== "listed" && setEditingId(c.id)';
       let out = src.replaceAll(needle, "setEditingId(c.id)");
       const wrap = '{c.status !== "listed" && (';
       if (!out.includes(wrap)) throw new Error("pre-mutation: missing Edit wrap");
@@ -27,12 +33,21 @@ const CASES = [
       return out;
     },
     vitestFilter: "MyCars hides Edit",
+    expectExit: 1,
     expectFailed: 1,
+    expectPassed: 0,
+    expectSkipped: 41,
+    expectTotal: 42,
     expectTestTitles: ["MyCars hides Edit and title opener while listed"],
   },
   {
     id: "ownership",
     rel: "server/rental/cars.ts",
+    preCheck(src) {
+      if (src.includes('if (false) throw new RentalError("Car not found.", 404);')) {
+        throw new Error("pre-mutation: ownership guard bypass marker already present");
+      }
+    },
     apply(src) {
       const line =
         'if (opts.ownerId && (car.ownerKind !== "private" || car.ownerUserId !== opts.ownerId)) throw new RentalError("Car not found.", 404);';
@@ -40,19 +55,32 @@ const CASES = [
       return src.replace(line, 'if (false) throw new RentalError("Car not found.", 404);');
     },
     vitestFilter: "updateCar scopes private owner",
+    expectExit: 1,
     expectFailed: 1,
+    expectPassed: 0,
+    expectSkipped: 41,
+    expectTotal: 42,
     expectTestTitles: ["updateCar scopes private owner with opts.ownerId"],
   },
   {
     id: "pending-review",
     rel: "server/rental/cars.ts",
+    preCheck(src) {
+      if (src.includes("wo-11157-guard: pending review stamp removed")) {
+        throw new Error("pre-mutation: pending-review guard marker already present");
+      }
+    },
     apply(src) {
       const line = 'fields.reviewStatus = "pending"; fields.reviewNote = null;';
       if (!src.includes(line)) throw new Error("pre-mutation: missing pending review stamp");
       return src.replace(line, "// wo-11157-guard: pending review stamp removed");
     },
     vitestFilter: "updateCar sets reviewStatus pending",
+    expectExit: 1,
     expectFailed: 1,
+    expectPassed: 0,
+    expectSkipped: 41,
+    expectTotal: 42,
     expectTestTitles: ["updateCar sets reviewStatus pending when owner changes reviewed fields"],
   },
 ];
@@ -106,6 +134,13 @@ function assertMutationPresent(mutated, marker) {
   if (!mutated.includes(marker)) throw new Error(`post-apply: expected mutation marker ${JSON.stringify(marker)}`);
 }
 
+function assertSummary(summary, expected, label) {
+  if (summary.failed !== expected.failed) throw new Error(`${label}: failed expected ${expected.failed} got ${summary.failed}`);
+  if (summary.passed !== expected.passed) throw new Error(`${label}: passed expected ${expected.passed} got ${summary.passed}`);
+  if (summary.skipped !== expected.skipped) throw new Error(`${label}: skipped expected ${expected.skipped} got ${summary.skipped}`);
+  if (summary.total !== expected.total) throw new Error(`${label}: total expected ${expected.total} got ${summary.total}`);
+}
+
 const results = [];
 
 for (const c of CASES) {
@@ -115,7 +150,9 @@ for (const c of CASES) {
   let caseOk = true;
   let detail = {};
   try {
-    const mutated = c.apply(before.toString("utf8"));
+    const beforeText = before.toString("utf8");
+    c.preCheck(beforeText);
+    const mutated = c.apply(beforeText);
     assertMutationPresent(mutated, c.id === "doorway" ? "setEditingId(c.id)" : c.id === "ownership" ? "if (false)" : "wo-11157-guard");
     writeFileSync(abs, mutated, "utf8");
 
@@ -124,10 +161,11 @@ for (const c of CASES) {
     const titles = failedVitestTitles(red.output);
     detail = { phase: "mutated", exit: red.exit, summary, titles };
 
-    if (summary.failed !== c.expectFailed) {
+    if (red.exit !== c.expectExit) {
       caseOk = false;
-      detail.error = `expected ${c.expectFailed} failed, got ${summary.failed}`;
+      detail.error = `expected mutated exit ${c.expectExit}, got ${red.exit}`;
     }
+    assertSummary(summary, { failed: c.expectFailed, passed: c.expectPassed, skipped: c.expectSkipped, total: c.expectTotal }, `${c.id} mutated`);
     for (const want of c.expectTestTitles) {
       if (!titles.includes(want)) {
         caseOk = false;
@@ -141,10 +179,11 @@ for (const c of CASES) {
     const green = runVitest();
     const greenSummary = parseTestsSummary(green.output);
     detail.restored = { exit: green.exit, summary: greenSummary };
-    if (greenSummary.failed !== 0) {
+    if (green.exit !== 0) {
       caseOk = false;
-      detail.error = `restored run expected 0 failed, got ${greenSummary.failed}`;
+      detail.error = `restored run expected exit 0, got ${green.exit}`;
     }
+    assertSummary(greenSummary, RESTORED_SUMMARY, `${c.id} restored`);
   } catch (err) {
     caseOk = false;
     detail.error = String(err?.message ?? err);

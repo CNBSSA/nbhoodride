@@ -1,6 +1,6 @@
 /**
  * WO #11157 impact map — function-scoped embedder checks (funnel #836 verdict
- * 7757950037). Integration behaviour lives in journey 59; these pin pure rules
+ * 7758165969). Integration behaviour lives in journey 59; these pin pure rules
  * and per-function wiring. No production data is written.
  */
 import { readFileSync } from "node:fs";
@@ -8,11 +8,101 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
 import { qualificationProblems, quoteRental, REVIEWED_FIELDS, settleReturn } from "@shared/rental";
-import { extractExportFunctionBody } from "./impactExtract";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (rel: string) => readFileSync(join(repoRoot, rel), "utf8");
+
+/** Bounded export-function body slice (test-only; no production helper module). */
+function extractExportFunctionBody(source: string, name: string): string {
+  const re = new RegExp(`export (?:async )?function ${name}\\s*\\(`);
+  const m = re.exec(source);
+  if (!m) throw new Error(`export function ${name} not found`);
+  return sliceFunctionFrom(source, m.index, m[0].length - 1);
+}
+
+function extractFunctionBody(source: string, name: string): string {
+  const re = new RegExp(`(?:^|\\n)(?:export )?(?:async )?function ${name}\\s*\\(`);
+  const m = re.exec(source);
+  if (!m) throw new Error(`function ${name} not found`);
+  const open = source.indexOf("(", m.index + m[0].length - 1);
+  return sliceFunctionFrom(source, m.index, 1 + (open - (m.index + m[0].length - 1)));
+}
+
+function sliceFunctionFrom(source: string, declStart: number, paramOpenOffset: number): string {
+  const paramOpen = declStart + paramOpenOffset;
+  let paren = 0;
+  let i = paramOpen;
+  for (; i < source.length; i++) {
+    const c = source[i];
+    if (c === "(") paren++;
+    else if (c === ")") {
+      paren--;
+      if (paren === 0) {
+        i++;
+        break;
+      }
+    }
+  }
+  if (paren !== 0) throw new Error("unclosed params");
+
+  let angle = 0;
+  let retBrace = 0;
+  let bodyStart = -1;
+  for (; i < source.length; i++) {
+    const c = source[i];
+    if (c === "<") angle++;
+    else if (c === ">") angle = Math.max(0, angle - 1);
+    else if (angle === 0 && retBrace === 0 && c === "{") {
+      bodyStart = i;
+      break;
+    } else if (angle === 0 && c === "{") retBrace++;
+    else if (angle === 0 && c === "}") retBrace = Math.max(0, retBrace - 1);
+  }
+  if (bodyStart < 0) throw new Error("no body brace");
+
+  let depth = 0;
+  for (let j = bodyStart; j < source.length; j++) {
+    if (source[j] === "{") depth++;
+    else if (source[j] === "}") {
+      depth--;
+      if (depth === 0) return source.slice(declStart, j + 1);
+    }
+  }
+  throw new Error("unclosed body");
+}
+
+function extractAppRouteBlock(source: string, method: "get" | "post" | "patch", path: string): string {
+  const esc = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`app\\.${method}\\("${esc}"`).exec(source);
+  if (!m) throw new Error(`route ${method} ${path} not found`);
+  const idx = m.index;
+  const asyncIdx = source.indexOf("async (", idx);
+  if (asyncIdx < 0 || asyncIdx > idx + 400) throw new Error(`no async handler for ${method} ${path}`);
+  const arrow = source.indexOf("=>", asyncIdx);
+  const bodyBrace = source.indexOf("{", arrow);
+  let depth = 0;
+  let bodyEnd = -1;
+  for (let j = bodyBrace; j < source.length; j++) {
+    if (source[j] === "{") depth++;
+    else if (source[j] === "}") {
+      depth--;
+      if (depth === 0) {
+        bodyEnd = j;
+        break;
+      }
+    }
+  }
+  if (bodyEnd < 0) throw new Error(`unclosed handler for ${method} ${path}`);
+  let end = bodyEnd + 1;
+  while (end < source.length && /\s/.test(source[end])) end++;
+  if (source.slice(end, end + 2) === ");") end += 2;
+  return source.slice(idx, end);
+}
+
 const fnBody = (rel: string, name: string) => extractExportFunctionBody(read(rel), name);
+const compBody = (rel: string, name: string) => extractFunctionBody(read(rel), name);
+const routeBlock = (method: "get" | "post" | "patch", path: string) =>
+  extractAppRouteBlock(read("server/rental/routes.ts"), method, path);
 
 const now = new Date("2026-06-15T12:00:00.000Z");
 const completePrivate = {
@@ -82,6 +172,11 @@ describe("impact: updateCar (cars.ts)", () => {
     expect(body).toMatch(/fields\.reviewStatus\s*=\s*"pending"/);
     expect(body).toMatch(/eq\(rentalBookings\.status, "collected"\)/);
   });
+  it("updateCar listing gate calls qualificationProblems(next, now)", () => {
+    const body = fnBody("server/rental/cars.ts", "updateCar");
+    expect(body).toMatch(/const problems = qualificationProblems\(next, now\)/);
+    expect(body).toMatch(/if \(body\?\.status === "listed"\) throw new RentalError\("This car cannot be listed yet\./);
+  });
   it("updateCar merges patches through carFields", () => {
     const body = fnBody("server/rental/cars.ts", "updateCar");
     expect(body).toMatch(/await carFields\(body, actorId, car/);
@@ -132,49 +227,50 @@ describe("impact: listOwnerCars (owners.ts)", () => {
 });
 
 describe("impact: GET /api/rent/my-cars (routes.ts → listOwnerCars)", () => {
-  it("GET bundles listOwnerCars for the desk", () => {
-    const routes = read("server/rental/routes.ts");
-    expect(routes).toMatch(/app\.get\("\/api\/rent\/my-cars"/);
-    expect(routes).toMatch(/listOwnerCars\(userIdOf\(req\)\)/);
+  it("GET door is authenticated and calls listOwnerCars", () => {
+    const block = routeBlock("get", "/api/rent/my-cars");
+    expect(block).toMatch(/isAuthenticated/);
+    expect(block).toMatch(/listOwnerCars\(userIdOf\(req\)\)/);
   });
 });
 
 describe("impact: POST /api/rent/my-cars (routes.ts → createOwnerCar)", () => {
   it("POST create door is authenticated and calls createOwnerCar", () => {
-    const src = read("server/rental/routes.ts");
-    expect(src).toMatch(/app\.post\("\/api\/rent\/my-cars"/);
-    expect(src).toMatch(/createOwnerCar\(userIdOf\(req\)/);
+    const block = routeBlock("post", "/api/rent/my-cars");
+    expect(block).toMatch(/isAuthenticated/);
+    expect(block).toMatch(/createOwnerCar\(userIdOf\(req\)/);
   });
 });
 
 describe("impact: PATCH /api/rent/my-cars/:id (routes.ts → updateOwnerCar)", () => {
-  it("PATCH owner save door calls updateOwnerCar", () => {
-    const src = read("server/rental/routes.ts");
-    expect(src).toMatch(/app\.patch\("\/api\/rent\/my-cars\/:id"/);
-    expect(src).toMatch(/updateOwnerCar\(userIdOf\(req\), String\(req\.params\.id\)/);
+  it("PATCH owner save door is authenticated and calls updateOwnerCar", () => {
+    const block = routeBlock("patch", "/api/rent/my-cars/:id");
+    expect(block).toMatch(/isAuthenticated/);
+    expect(block).toMatch(/updateOwnerCar\(userIdOf\(req\), String\(req\.params\.id\)/);
   });
 });
 
 describe("impact: GET /api/admin/rental/cars (routes.ts → listAllCars)", () => {
-  it("admin list door calls listAllCars", () => {
-    const src = read("server/rental/routes.ts");
-    expect(src).toMatch(/app\.get\("\/api\/admin\/rental\/cars"/);
-    expect(src).toMatch(/listAllCars\(\)/);
+  it("admin list door is admin session auth and calls listAllCars", () => {
+    const block = routeBlock("get", "/api/admin/rental/cars");
+    expect(block).toMatch(/isAdminOrSessionAuth/);
+    expect(block).toMatch(/listAllCars\(\)/);
   });
 });
 
 describe("impact: PATCH /api/admin/rental/cars/:id (routes.ts → updateFleetCar)", () => {
-  it("admin PATCH fleet car calls updateFleetCar", () => {
-    const src = read("server/rental/routes.ts");
-    expect(src).toMatch(/app\.patch\("\/api\/admin\/rental\/cars\/:id"/);
-    expect(src).toMatch(/updateFleetCar\(String\(req\.params\.id\), req\.body/);
+  it("admin PATCH fleet car is admin session auth and calls updateFleetCar", () => {
+    const block = routeBlock("patch", "/api/admin/rental/cars/:id");
+    expect(block).toMatch(/isAdminOrSessionAuth/);
+    expect(block).toMatch(/updateFleetCar\(String\(req\.params\.id\), req\.body/);
   });
 });
 
 describe("impact: POST /api/admin/rental/cars/:id/review (reviewOwnerCar)", () => {
-  it("admin review route calls reviewOwnerCar for private cars", () => {
-    const src = read("server/rental/routes.ts");
-    expect(src).toMatch(/reviewOwnerCar\(String\(req\.params\.id\)/);
+  it("admin review door is admin session auth and calls reviewOwnerCar", () => {
+    const block = routeBlock("post", "/api/admin/rental/cars/:id/review");
+    expect(block).toMatch(/isAdminOrSessionAuth/);
+    expect(block).toMatch(/reviewOwnerCar\(String\(req\.params\.id\)/);
   });
 });
 
@@ -196,10 +292,11 @@ describe("impact: confirmRental (bookings.ts)", () => {
 });
 
 describe("impact: collectRental (bookings.ts)", () => {
-  it("collectRental only from confirmed and verifies collection photos in its own body", () => {
+  it("collectRental only from confirmed, verifies collection photos, and pins qualificationProblems(carNow, now)", () => {
     const body = fnBody("server/rental/bookings.ts", "collectRental");
     expect(body).toMatch(/status !== "confirmed"/);
     expect(body).toMatch(/verifiedPhotoList\(body\?\.photos, actorId, "collection photo"\)/);
+    expect(body).toMatch(/qualificationProblems\(carNow, now\)/);
     expect(body).not.toMatch(/"return photo"/);
   });
 });
@@ -214,30 +311,33 @@ describe("impact: returnRental (bookings.ts)", () => {
 });
 
 describe("impact: RentPage / MyCars", () => {
-  it("RentPage My cars tab embeds MyCars", () => {
+  it("RentPage My cars tab embeds MyCars on one line (no cross-tab slice)", () => {
     const src = read("client/src/pages/RentPage.tsx");
     expect(src).toMatch(/import \{ MyCars \}/);
-    expect(src).toMatch(/tab === "cars".*<MyCars/s);
+    expect(src).toContain(
+      '{tab === "cars" && (isAuthenticated ? <MyCars /> : <RentSignInPrompt action="list" />)}',
+    );
     expect(src).toMatch(/button-rent-tab-cars/);
   });
 });
 
 describe("impact: MyCars doorway (MyCars.tsx)", () => {
   it("MyCars hides Edit and title opener while listed", () => {
-    const src = read("client/src/components/rental/MyCars.tsx");
-    expect(src).toMatch(/c\.status !== "listed" && setEditingId\(c\.id\)/);
-    expect(src).toMatch(/\{c\.status !== "listed" && \(/);
-    expect(src).toMatch(/button-owner-edit-car-\$\{c\.id\}/);
+    const body = compBody("client/src/components/rental/MyCars.tsx", "MyCars");
+    expect(body).toMatch(/c\.status !== "listed" && setEditingId\(c\.id\)/);
+    expect(body).toMatch(/\{c\.status !== "listed" && \(/);
+    expect(body).toMatch(/button-owner-edit-car-\$\{c\.id\}/);
   });
 });
 
 describe("impact: OwnerCarForm (MyCars.tsx)", () => {
-  it("OwnerCarForm PATCH save and prefilled state live in MyCars", () => {
-    const src = read("client/src/components/rental/MyCars.tsx");
-    expect(src).toMatch(/function OwnerCarForm/);
-    expect(src).toMatch(/PATCH.*\/api\/rent\/my-cars\/\$\{car\.id\}/);
-    expect(src).toMatch(/dateFieldValue/);
-    expect(src).toMatch(/form-owner-car-edit-\$\{car/);
+  it("OwnerCarForm PATCH save and prefilled state live in OwnerCarForm body", () => {
+    const body = compBody("client/src/components/rental/MyCars.tsx", "OwnerCarForm");
+    expect(body).toMatch(/PATCH.*\/api\/rent\/my-cars\/\$\{car\.id\}/);
+    expect(body).toMatch(/dateFieldValue/);
+    expect(body).toMatch(/form-owner-car-edit-\$\{car/);
+    expect(body).toMatch(/button-owner-save-car-edit-\$\{car!\.id\}/);
+    expect(body).toMatch(/button-owner-cancel-edit-\$\{car!\.id\}/);
   });
 });
 
@@ -251,35 +351,47 @@ describe("impact: PhotoPicker (MyCars.tsx)", () => {
 });
 
 describe("impact: DocUpload (MyCars.tsx)", () => {
-  it("DocUpload wraps ObjectUploader for owner papers", () => {
-    const src = read("client/src/components/rental/MyCars.tsx");
-    expect(src).toMatch(/function DocUpload/);
-    expect(src).toMatch(/button-owner-doc-registration/);
+  it("DocUpload wraps ObjectUploader for owner papers inside DocUpload body", () => {
+    const body = compBody("client/src/components/rental/MyCars.tsx", "DocUpload");
+    expect(body).toMatch(/ObjectUploader/);
+    const my = read("client/src/components/rental/MyCars.tsx");
+    expect(my).toMatch(/button-owner-doc-registration/);
   });
 });
 
-describe("impact: pick-up field (MyCars.tsx)", () => {
-  it("pick-up uses AddressAutocomplete", () => {
-    const src = read("client/src/components/rental/MyCars.tsx");
-    expect(src).toMatch(/AddressAutocomplete/);
-    expect(src).toMatch(/input-owner-pickup/);
+describe("impact: pick-up field (OwnerCarForm in MyCars.tsx)", () => {
+  it("pick-up uses AddressAutocomplete in OwnerCarForm", () => {
+    const body = compBody("client/src/components/rental/MyCars.tsx", "OwnerCarForm");
+    expect(body).toMatch(/AddressAutocomplete/);
+    expect(body).toMatch(/input-owner-pickup/);
   });
 });
 
-describe("impact: owner form fee labels (MyCars.tsx)", () => {
+describe("impact: owner form fee labels (OwnerCarForm in MyCars.tsx)", () => {
   it("deposit label is separate from per-mile and per-late-hour labels", () => {
-    const src = read("client/src/components/rental/MyCars.tsx");
-    expect(src).toMatch(/field\("deposit", "Deposit \(\$100 to \$1,000; blank = \$250\)"/);
-    expect(src).toMatch(/field\("extraMileFee", "Per extra mile \(\$\)"/);
-    expect(src).toMatch(/field\("lateHourFee", "Per late hour \(\$\)"/);
+    const body = compBody("client/src/components/rental/MyCars.tsx", "OwnerCarForm");
+    expect(body).toMatch(/field\("deposit", "Deposit \(\$100 to \$1,000; blank = \$250\)"/);
+    expect(body).toMatch(/field\("extraMileFee", "Per extra mile \(\$\)"/);
+    expect(body).toMatch(/field\("lateHourFee", "Per late hour \(\$\)"/);
   });
 });
 
 describe("impact: button registers (shipped-buttons + audit baseline)", () => {
-  it("owner edit doorway buttons are registered in shipped-buttons", () => {
+  it("owner edit doorway buttons are registered in shipped-buttons and audit known", () => {
     const { shipped } = JSON.parse(read("scripts/e2e/shipped-buttons.json")) as { shipped: string[] };
-    for (const id of ["button-owner-edit-car-*", "button-owner-open-car-*", "button-owner-save-car-edit-*", "button-owner-cancel-edit-*"]) {
+    const baseline = JSON.parse(read("scripts/e2e/button-audit-baseline.json")) as {
+      known: string[];
+      unreachable: Record<string, string>;
+    };
+    for (const id of [
+      "button-owner-edit-car-*",
+      "button-owner-open-car-*",
+      "button-owner-save-car-edit-*",
+      "button-owner-cancel-edit-*",
+    ]) {
       expect(shipped).toContain(id);
+      expect(baseline.known).toContain(id);
+      expect(baseline.unreachable[id]).toMatch(/journey 59/);
     }
   });
   it("list and hide neighbour buttons are registered in shipped-buttons and baseline", () => {
@@ -297,6 +409,8 @@ describe("impact: button registers (shipped-buttons + audit baseline)", () => {
     expect(baseline.unreachable["button-owner-edit-car-*"]).not.toMatch(/clicks Edit car/);
     expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/title opens edit/);
     expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/journey 59/);
+    expect(baseline.unreachable["button-owner-save-car-edit-*"]).toMatch(/journey 59/);
+    expect(baseline.unreachable["button-owner-cancel-edit-*"]).toMatch(/journey 59/);
   });
 });
 
