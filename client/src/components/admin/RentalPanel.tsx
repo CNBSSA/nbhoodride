@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
-import { money, MIN_PHOTOS } from "@shared/rental";
+import { money, MIN_PHOTOS, ownerCarReviewApproveWords } from "@shared/rental";
 
 interface AdminCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string; licensePlate: string; vin: string | null;
@@ -92,7 +92,13 @@ function OwnerCarReview({ carId }: { carId: string }) {
   const [note, setNote] = useState("");
   const review = useMutation({
     mutationFn: async (decision: "approve" | "reject") => (await apiRequest("POST", `/api/admin/rental/cars/${carId}/review`, { decision, note })).json(),
-    onSuccess: (c: any) => { toast({ title: c.reviewStatus === "approved" ? "Papers accepted" : "Sent back", description: c.reviewStatus === "approved" ? "The owner can list it now." : "The owner is shown your note." }); queryClient.invalidateQueries({ queryKey: ["/api/admin/rental/cars"] }); },
+    onSuccess: (c: any) => {
+      if (c.reviewStatus === "approved") {
+        const words = ownerCarReviewApproveWords({ ownerCanListNow: c.ownerCanListNow, problems: c.problems });
+        toast(words);
+      } else toast({ title: "Sent back", description: "The owner is shown your note." });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/rental/cars"] });
+    },
     onError: (e: Error) => toast({ title: "Could not record the check", description: e.message, variant: "destructive" }),
   });
   return (

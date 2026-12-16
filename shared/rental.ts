@@ -84,6 +84,9 @@ const expiresAfter = (d: Date | string | null | undefined, now: Date): boolean =
   return Number.isFinite(t) && t > now.getTime();
 };
 
+/** The qualification line that applies only while PG Ride has not yet approved the papers. */
+export const OWNER_CAR_PENDING_REVIEW_PROBLEM = "PG Ride has not checked the papers yet." as const;
+
 /**
  * Why a car may not be listed, in words an admin can act on. Empty = qualified.
  * A car is listed only while this is empty, and the sweep hides it the day it
@@ -117,9 +120,26 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
     ];
     for (const [name, url] of docs) if (!url) out.push(`A photo of the ${name} is missing.`);
     if (car.reviewStatus === "rejected") out.push("PG Ride could not accept the papers; see the note, fix them and send again.");
-    else if (car.reviewStatus !== "approved") out.push("PG Ride has not checked the papers yet.");
+    else if (car.reviewStatus !== "approved") out.push(OWNER_CAR_PENDING_REVIEW_PROBLEM);
   }
   return out;
+}
+
+/**
+ * Everything still wrong with a private car if PG Ride were to accept its papers
+ * now — every missing paper, expiry, photo, and field, but never the
+ * pending-review line itself.
+ */
+export function ownerCarQualificationBlockersForApprove(car: CarForQualification, now: Date = new Date()): string[] {
+  return qualificationProblems({ ...car, reviewStatus: "approved" }, now).filter((p) => p !== OWNER_CAR_PENDING_REVIEW_PROBLEM);
+}
+
+/** Words for the admin toast after accepting a private owner's papers — never claims listing when something still blocks it. */
+export function ownerCarReviewApproveWords(body: { ownerCanListNow?: boolean; problems?: string[] }): { title: string; description: string } {
+  const title = "Papers accepted";
+  if (body.ownerCanListNow) return { title, description: "The owner can list it now." };
+  if (body.problems?.length) return { title, description: `The car still cannot be listed: ${body.problems.join(" ")}` };
+  return { title, description: "The owner still needs to add how they want to be paid before listing." };
 }
 
 /** The expiry dates that fall on one of the warning days, for the owner's reminder. */

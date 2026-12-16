@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS } from "./rental";
+import {
+  qualificationProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS,
+  ownerCarQualificationBlockersForApprove, ownerCarReviewApproveWords, OWNER_CAR_PENDING_REVIEW_PROBLEM,
+} from "./rental";
 
 const now = new Date("2026-09-27T12:00:00Z");
 const inAYear = new Date("2027-09-27T00:00:00Z");
@@ -139,6 +142,33 @@ describe("fleetDriverMayDrive", () => {
 
 
 import { ownerSplit, RENTAL_PLATFORM_SHARE } from "./rental";
+
+describe("ownerCarQualificationBlockersForApprove", () => {
+  const barePending = { ownerKind: "private" as const, reviewStatus: "pending" as const };
+  it("names all four missing papers and never the pending-review line", () => {
+    const blockers = ownerCarQualificationBlockersForApprove(barePending, now);
+    expect(blockers).not.toContain(OWNER_CAR_PENDING_REVIEW_PROBLEM);
+    expect(blockers.filter((p) => /photo of the/.test(p)).length).toBe(4);
+    expect(blockers.join(" | ")).toMatch(/registration card/);
+    expect(blockers.join(" | ")).toMatch(/inspection certificate/);
+    expect(blockers.join(" | ")).toMatch(/proof of ownership/);
+  });
+  it("is empty when the car would qualify once approved", () => {
+    const complete = {
+      ...good, ownerKind: "private" as const, reviewStatus: "pending" as const,
+      registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o",
+    };
+    expect(ownerCarQualificationBlockersForApprove(complete, now)).toEqual([]);
+  });
+});
+
+describe("ownerCarReviewApproveWords", () => {
+  it("claims listing only when ownerCanListNow", () => {
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: true }).description).toMatch(/can list it now/);
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: false, problems: ["A photo of the registration card is missing."] }).description).not.toMatch(/can list it now/);
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: false, problems: [] }).description).toMatch(/how they want to be paid/);
+  });
+});
 
 describe("private owner cars", () => {
   const privateCar = { ...good, ownerKind: "private", reviewStatus: "approved", registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o" };
