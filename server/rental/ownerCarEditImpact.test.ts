@@ -1,16 +1,18 @@
 /**
- * WO #11157 impact map — one named regression check per embedder (funnel #836
- * verdict 7757133079). Integration behaviour lives in journey 59; these pin pure
- * rules and wiring that every door shares. No production data is written.
+ * WO #11157 impact map — function-scoped embedder checks (funnel #836 verdict
+ * 7757950037). Integration behaviour lives in journey 59; these pin pure rules
+ * and per-function wiring. No production data is written.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, quoteRental, REVIEWED_FIELDS, depositProblem } from "@shared/rental";
+import { qualificationProblems, quoteRental, REVIEWED_FIELDS, settleReturn } from "@shared/rental";
+import { extractExportFunctionBody } from "./impactExtract";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (rel: string) => readFileSync(join(repoRoot, rel), "utf8");
+const fnBody = (rel: string, name: string) => extractExportFunctionBody(read(rel), name);
 
 const now = new Date("2026-06-15T12:00:00.000Z");
 const completePrivate = {
@@ -37,95 +39,103 @@ const completePrivate = {
 
 describe("impact: createOwnerCar (owners.ts)", () => {
   it("createOwnerCar pages ops and starts pending/hidden", () => {
-    const src = read("server/rental/owners.ts");
-    expect(src).toMatch(/export async function createOwnerCar/);
-    expect(src).toMatch(/reviewStatus:\s*"pending"/);
-    expect(src).toMatch(/ownerKind:\s*"private"/);
-    expect(src).toMatch(/A private car to check/);
+    const body = fnBody("server/rental/owners.ts", "createOwnerCar");
+    expect(body).toMatch(/reviewStatus:\s*"pending"/);
+    expect(body).toMatch(/ownerKind:\s*"private"/);
+    expect(body).toMatch(/A private car to check/);
+  });
+  it("createOwnerCar parses the body through carFields", () => {
+    const body = fnBody("server/rental/owners.ts", "createOwnerCar");
+    expect(body).toMatch(/await carFields\(body, ownerId/);
   });
 });
 
 describe("impact: createFleetCar (cars.ts)", () => {
-  it("createFleetCar does not use the private-owner review queue", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function createFleetCar/);
-    expect(src).toMatch(/ownerKind:\s*"fleet"/);
-    expect(src).not.toMatch(/createFleetCar[\s\S]*reviewStatus:\s*"pending"/);
+  it("createFleetCar is fleet and does not set private review pending inside its own body", () => {
+    const body = fnBody("server/rental/cars.ts", "createFleetCar");
+    expect(body).toMatch(/ownerKind:\s*"fleet"/);
+    expect(body).not.toMatch(/reviewStatus:\s*"pending"/);
+  });
+  it("createFleetCar parses the body through carFields", () => {
+    const body = fnBody("server/rental/cars.ts", "createFleetCar");
+    expect(body).toMatch(/await carFields\(body, actorId\)/);
   });
 });
 
 describe("impact: carFields (cars.ts)", () => {
   it("carFields verifies store paths and money fields", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function carFields/);
-    expect(src).toMatch(/verifiedStorePath/);
-    expect(src).toMatch(/depositProblem/);
-    expect(src).toMatch(/what: "car photo"/);
-  });
-  it("createOwnerCar parses the body through carFields", () => {
-    const src = read("server/rental/owners.ts");
-    expect(src).toMatch(/createOwnerCar[\s\S]*await carFields\(body, ownerId/);
-  });
-  it("createFleetCar parses the body through carFields", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/createFleetCar[\s\S]*await carFields\(body, actorId\)/);
-  });
-  it("updateCar merges patches through carFields", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/updateCar[\s\S]*await carFields\(body, actorId, car/);
+    const body = fnBody("server/rental/cars.ts", "carFields");
+    expect(body).toMatch(/verifiedStorePath/);
+    expect(body).toMatch(/depositProblem/);
+    expect(body).toMatch(/what: "car photo"/);
   });
 });
 
 describe("impact: updateCar (cars.ts)", () => {
-  it("updateCar scopes private edits with opts.ownerId and blocks collected reviewed-field changes", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function updateCar/);
-    expect(src).toMatch(/opts\.ownerId && \(car\.ownerKind !== "private" \|\| car\.ownerUserId !== opts\.ownerId\)/);
-    expect(src).toMatch(/eq\(rentalBookings\.status, "collected"\)/);
-    expect(src).toMatch(/REVIEWED_FIELDS\.some/);
+  it("updateCar scopes private owner with opts.ownerId", () => {
+    const body = fnBody("server/rental/cars.ts", "updateCar");
+    expect(body).toMatch(/opts\.ownerId && \(car\.ownerKind !== "private" \|\| car\.ownerUserId !== opts\.ownerId\)/);
+  });
+  it("updateCar sets reviewStatus pending when owner changes reviewed fields", () => {
+    const body = fnBody("server/rental/cars.ts", "updateCar");
+    expect(body).toMatch(/REVIEWED_FIELDS\.some/);
+    expect(body).toMatch(/fields\.reviewStatus\s*=\s*"pending"/);
+    expect(body).toMatch(/eq\(rentalBookings\.status, "collected"\)/);
+  });
+  it("updateCar merges patches through carFields", () => {
+    const body = fnBody("server/rental/cars.ts", "updateCar");
+    expect(body).toMatch(/await carFields\(body, actorId, car/);
   });
 });
 
 describe("impact: updateFleetCar (cars.ts)", () => {
   it("updateFleetCar delegates to updateCar without ownerId", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function updateFleetCar/);
-    expect(src).toMatch(/return updateCar\(carId, body, actorId, \{\}, now\)/);
+    const body = fnBody("server/rental/cars.ts", "updateFleetCar");
+    expect(body).toMatch(/return updateCar\(carId, body, actorId, \{\}, now\)/);
   });
 });
 
 describe("impact: updateOwnerCar (owners.ts)", () => {
   it("updateOwnerCar routes through updateCar with ownerId and payout gate for listing", () => {
-    const src = read("server/rental/owners.ts");
-    expect(src).toMatch(/export async function updateOwnerCar/);
-    expect(src).toMatch(/updateCar\(carId, body, ownerId, \{ ownerId \}\)/);
-    expect(src).toMatch(/body\?\.status === "listed" && !\(await getOwnerPayout/);
+    const body = fnBody("server/rental/owners.ts", "updateOwnerCar");
+    expect(body).toMatch(/updateCar\(carId, body, ownerId, \{ ownerId \}\)/);
+    expect(body).toMatch(/body\?\.status === "listed" && !\(await getOwnerPayout/);
   });
 });
 
 describe("impact: listAllCars (cars.ts)", () => {
-  it("listAllCars attaches qualificationProblems for admin", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function listAllCars/);
-    expect(src).toMatch(/problems: qualificationProblems/);
+  it("listAllCars attaches qualificationProblems inside its own body", () => {
+    const body = fnBody("server/rental/cars.ts", "listAllCars");
+    expect(body).toMatch(/problems: qualificationProblems\(c, now\)/);
   });
 });
 
 describe("impact: getListedCar (cars.ts)", () => {
-  it("getListedCar refuses hidden or unqualified cars", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function getListedCar/);
-    expect(src).toMatch(/qualificationProblems\(car, now\)\.length/);
+  it("getListedCar refuses unqualified cars inside its own body", () => {
+    const body = fnBody("server/rental/cars.ts", "getListedCar");
+    expect(body).toMatch(/qualificationProblems\(car, now\)\.length/);
+  });
+});
+
+describe("impact: listAvailableCars (cars.ts)", () => {
+  it("listAvailableCars gates on qualificationProblems inside its own body", () => {
+    const body = fnBody("server/rental/cars.ts", "listAvailableCars");
+    expect(body).toMatch(/qualificationProblems\(car, now\)\.length\)/);
+  });
+});
+
+describe("impact: listOwnerCars (owners.ts)", () => {
+  it("listOwnerCars attaches qualificationProblems inside its own body", () => {
+    const body = fnBody("server/rental/owners.ts", "listOwnerCars");
+    expect(body).toMatch(/problems: qualificationProblems\(c, now\)/);
   });
 });
 
 describe("impact: GET /api/rent/my-cars (routes.ts → listOwnerCars)", () => {
-  it("GET bundles listOwnerCars problems for the desk", () => {
+  it("GET bundles listOwnerCars for the desk", () => {
     const routes = read("server/rental/routes.ts");
-    const owners = read("server/rental/owners.ts");
     expect(routes).toMatch(/app\.get\("\/api\/rent\/my-cars"/);
     expect(routes).toMatch(/listOwnerCars\(userIdOf\(req\)\)/);
-    expect(owners).toMatch(/problems: qualificationProblems/);
   });
 });
 
@@ -168,27 +178,38 @@ describe("impact: POST /api/admin/rental/cars/:id/review (reviewOwnerCar)", () =
   });
 });
 
-describe("impact: bookings neighbour (bookings.ts → getListedCar)", () => {
-  it("quoteFor loads cars through getListedCar", () => {
-    const src = read("server/rental/bookings.ts");
-    expect(src).toMatch(/getListedCar\(carId, now\)/);
-  });
-  it("confirmRental re-checks qualificationProblems on the car", () => {
-    const src = read("server/rental/bookings.ts");
-    expect(src).toMatch(/confirmRental[\s\S]*qualificationProblems\(car/);
-  });
-  it("collectRental only from confirmed and verifies collection photos", () => {
-    const src = read("server/rental/bookings.ts");
-    expect(src).toMatch(/collectRental[\s\S]*status !== "confirmed"/);
-    expect(src).toMatch(/collectRental[\s\S]*verifiedPhotoList/);
+describe("impact: quoteFor (bookings.ts)", () => {
+  it("quoteFor loads cars through getListedCar in its own body", () => {
+    const body = fnBody("server/rental/bookings.ts", "quoteFor");
+    expect(body).toMatch(/await getListedCar\(carId, now\)/);
+    expect(body).not.toMatch(/verifiedPhotoList/);
   });
 });
 
-describe("impact: listAvailableCars (cars.ts)", () => {
-  it("listAvailableCars still gates on qualificationProblems", () => {
-    const src = read("server/rental/cars.ts");
-    expect(src).toMatch(/export async function listAvailableCars/);
-    expect(src).toMatch(/qualificationProblems\(car, now\)\.length\)/);
+describe("impact: confirmRental (bookings.ts)", () => {
+  it("confirmRental re-checks qualificationProblems on the car in its own body", () => {
+    const body = fnBody("server/rental/bookings.ts", "confirmRental");
+    expect(body).toMatch(/qualificationProblems\(car/);
+    expect(body).not.toMatch(/verifiedPhotoList/);
+    expect(body).not.toMatch(/status !== "confirmed"/);
+  });
+});
+
+describe("impact: collectRental (bookings.ts)", () => {
+  it("collectRental only from confirmed and verifies collection photos in its own body", () => {
+    const body = fnBody("server/rental/bookings.ts", "collectRental");
+    expect(body).toMatch(/status !== "confirmed"/);
+    expect(body).toMatch(/verifiedPhotoList\(body\?\.photos, actorId, "collection photo"\)/);
+    expect(body).not.toMatch(/"return photo"/);
+  });
+});
+
+describe("impact: returnRental (bookings.ts)", () => {
+  it("returnRental settles with settleReturn and return photos, not collection photos", () => {
+    const body = fnBody("server/rental/bookings.ts", "returnRental");
+    expect(body).toMatch(/settleReturn\(/);
+    expect(body).toMatch(/verifiedPhotoList\(body\?\.photos, actorId, "return photo"\)/);
+    expect(body).not.toMatch(/"collection photo"/);
   });
 });
 
@@ -198,6 +219,15 @@ describe("impact: RentPage / MyCars", () => {
     expect(src).toMatch(/import \{ MyCars \}/);
     expect(src).toMatch(/tab === "cars".*<MyCars/s);
     expect(src).toMatch(/button-rent-tab-cars/);
+  });
+});
+
+describe("impact: MyCars doorway (MyCars.tsx)", () => {
+  it("MyCars hides Edit and title opener while listed", () => {
+    const src = read("client/src/components/rental/MyCars.tsx");
+    expect(src).toMatch(/c\.status !== "listed" && setEditingId\(c\.id\)/);
+    expect(src).toMatch(/\{c\.status !== "listed" && \(/);
+    expect(src).toMatch(/button-owner-edit-car-\$\{c\.id\}/);
   });
 });
 
@@ -261,6 +291,13 @@ describe("impact: button registers (shipped-buttons + audit baseline)", () => {
       expect(baseline.unreachable[id]).toMatch(/journey 59/);
     }
   });
+  it("Edit is in the audit register; journey 59 opens the form through the title, not Edit car", () => {
+    const baseline = JSON.parse(read("scripts/e2e/button-audit-baseline.json")) as { unreachable: Record<string, string> };
+    expect(baseline.unreachable["button-owner-edit-car-*"]).toMatch(/journey 59/);
+    expect(baseline.unreachable["button-owner-edit-car-*"]).not.toMatch(/clicks Edit car/);
+    expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/title opens edit/);
+    expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/journey 59/);
+  });
 });
 
 describe("impact: fleet/admin RentalPanel neighbour", () => {
@@ -280,11 +317,16 @@ describe("impact: qualificationProblems pending review (journey 59 sound)", () =
   });
 });
 
-describe("impact: money to the cent (collected booking)", () => {
-  it("quoteRental totals 2 days at $55.55 to $111.10", () => {
+describe("impact: money to the cent (quoteRental + settleReturn)", () => {
+  it("quoteRental totals 2 days at $55.55 to $111.10 with $250.00 deposit", () => {
     const starts = new Date("2026-07-01T10:00:00.000Z");
     const ends = new Date("2026-07-03T10:00:00.000Z");
-    const q = quoteRental({ dailyPrice: "55.55", deposit: "250.00", milesPerDay: 150 }, starts, ends, new Date("2026-06-01T00:00:00.000Z"));
+    const q = quoteRental(
+      { dailyPrice: "55.55", deposit: "250.00", milesPerDay: 150 },
+      starts,
+      ends,
+      new Date("2026-06-01T00:00:00.000Z"),
+    );
     expect(q.ok).toBe(true);
     if (q.ok) {
       expect(q.quote.days).toBe(2);
@@ -293,9 +335,31 @@ describe("impact: money to the cent (collected booking)", () => {
       expect(q.quote.deposit).toBe(250);
     }
   });
-  it("deposit and per-mile / late-hour defaults match owner form seeds", () => {
-    expect(depositProblem("250.00")).toBeNull();
-    expect(depositProblem("99.99")).toMatch(/between/);
+  it("settleReturn charges exactly $0.40 per extra mile on a $250.00 deposit", () => {
+    const s = settleReturn({
+      milesAllowed: 300,
+      collectOdometer: 10000,
+      returnOdometer: 10400,
+      extraMileFee: "0.40",
+      endsAt: "2026-10-03T10:00:00Z",
+      returnedAt: "2026-10-03T09:00:00Z",
+      lateHourFee: "15.00",
+      deposit: "250.00",
+    });
+    expect(s.ok && s.settlement).toMatchObject({ extraMiles: 100, extraMilesCharge: 40, fromDeposit: 40, depositReleased: 210 });
+  });
+  it("settleReturn charges exactly $15.00 per late hour started (no grace)", () => {
+    const s = settleReturn({
+      milesAllowed: 300,
+      collectOdometer: 10000,
+      returnOdometer: 10000,
+      extraMileFee: "0.40",
+      endsAt: "2026-10-03T10:00:00Z",
+      returnedAt: "2026-10-03T10:01:00Z",
+      lateHourFee: "15.00",
+      deposit: "250.00",
+    });
+    expect(s.ok && s.settlement).toMatchObject({ lateHours: 1, lateCharge: 15, fromDeposit: 15, depositReleased: 235 });
   });
 });
 

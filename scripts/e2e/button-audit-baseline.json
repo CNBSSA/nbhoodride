@@ -379,7 +379,7 @@
     "button-owner-settle-*": "shown only on a returned rental whose settlement failed; settling charges a card",
     "button-owner-list-car-*": "shown on a hidden owner car when payout is on file; journey 59 browser leg clicks List for rent",
     "button-owner-hide-car-*": "shown on a listed owner car; journey 59 browser leg clicks Take off the list",
-    "button-owner-edit-car-*": "shown only on a hidden owner car; journey 59 opens the edit form in Chromium (API leg completes missing items through PATCH)",
+    "button-owner-edit-car-*": "shown only on a hidden owner car; journey 59 counts it but opens the edit form through the title (button-owner-open-car-*), not this button; API leg completes missing items through PATCH",
     "button-owner-open-car-*": "title opens edit on a hidden car; journey 59 browser leg opens through title and saves colour through Save changes",
     "button-owner-cancel-edit-*": "shown only while editing a hidden owner car; journey 59 browser leg does not press Close",
     "button-owner-save-car-edit-*": "shown only in the owner edit form; journey 59 browser leg saves colour through Save changes; API leg saves missing items through PATCH",
