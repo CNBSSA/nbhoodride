@@ -251,7 +251,10 @@ describe("CSRF → limiters → route order (behavioural; mount-after-route must
     }
   });
 
-  it("missing CSRF still 403 before limiter/route body runs (CSRF precedes limiters)", async () => {
+  it("CSRF-before-limiters behavioural: repeated missing-CSRF beyond authMax stay 403 csrfFailed (limiter unconsumed), then valid-CSRF failures trip 429", async () => {
+    // One missing-CSRF POST at authMax 1 is 403 under BOTH csrf-first and limiter-first
+    // (Keith cure-2 blocker 1). Prove order: missing-CSRF past the max never 429, then
+    // valid-CSRF wrong-token failures still get a full authMax budget before 429.
     const storage = memoryStorage();
     const boot = await listenProductionSetupApp({
       storage,
@@ -265,19 +268,86 @@ describe("CSRF → limiters → route order (behavioural; mount-after-route must
     try {
       const csrfRes = await fetch(`${boot.base}/admin/setup`);
       const csrf = cookieFrom(csrfRes)!;
-      // No X-CSRF-Token — csrfMiddleware must refuse with 403 csrfFailed, not 429.
-      const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Cookie: `csrf_token=${csrf}`,
-        },
-        body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
-      });
-      expect(res.status).toBe(403);
-      expect((await res.json()).csrfFailed).toBe(true);
+      for (let i = 0; i < 4; i++) {
+        const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+          },
+          body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+        });
+        expect(res.status, `missing-CSRF #${i + 1} must be 403 not 429`).toBe(403);
+        expect((await res.json()).csrfFailed).toBe(true);
+      }
+      const fail = async () => {
+        const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+            "X-CSRF-Token": csrf,
+          },
+          body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+        });
+        return { status: res.status, body: await res.json() };
+      };
+      const first = await fail();
+      expect(first.status).toBe(403);
+      expect(first.body.csrfFailed).toBeUndefined();
+      expect(first.body.message).toBe("Invalid setup token");
+      const limited = await fail();
+      expect(limited.status).toBe(429);
+      expect(limited.body.message).toMatch(/Too many failed attempts/);
     } finally {
       await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("limiter-before-csrf mutation bite: missing-CSRF beyond authMax becomes 429 (proves the strong test distinguishes order)", async () => {
+    const storage = memoryStorage();
+    const app = express();
+    app.set("trust proxy", 1);
+    app.use(express.json({ limit: "1mb" }));
+    // WRONG ORDER — limiters before csrfMiddleware (defect the strong test must catch).
+    mountAdminSetupRateLimiters(app, {
+      general: createGeneralLimiter(1000),
+      auth: createAuthLimiter(1),
+    });
+    app.use(csrfMiddleware);
+    registerAdminSetupHttp(app, {
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      hashRounds: 4,
+    });
+    const server = await new Promise<Server>((resolve) => {
+      const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const csrfRes = await fetch(`${base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      const missing = () =>
+        fetch(`${base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+          },
+          body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+        });
+      const first = await missing();
+      expect(first.status).toBe(403);
+      expect((await first.json()).csrfFailed).toBe(true);
+      const second = await missing();
+      // Limiter consumed the first failure → second missing-CSRF is 429, not csrfFailed.
+      expect(second.status).toBe(429);
+      expect((await second.json()).message).toMatch(/Too many failed attempts/);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
     }
   });
 });

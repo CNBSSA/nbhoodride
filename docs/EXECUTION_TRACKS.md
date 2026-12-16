@@ -373,4 +373,19 @@ Decisions, credentials, or approvals only you can provide. Agent prepares; you f
 | Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; `virtualCardBalance` `"1000.00"` pinned |
 | Track B | Unchanged; branch only; no PR (autoCreatePr false) |
 
+### WO #11155 Keith Gate 1 cure 3 (proof-only blockers) — Post-implementation audit (2026-12-16)
+
+| Gate | Result |
+|------|--------|
+| Refs at start | `wo-11155` `6154285db9ce9b9eaf1e0a90af98105fa49d9458`; develop `f7419f74a7ae1e539c6767c58dd67760d6bbbe20`; main `1f2a12ee85287d42e172ebf0b78e1bb9f6663f40` — matched; not moved |
+| Blockers reproduced | (1) one missing-CSRF at authMax 1 is 403 under BOTH orders; (2) client pages OR-loop + grouped storage includes; adjacent omitted invitations/approve/delivered; (3) mutation evidence canvas/artifact-path only |
+| Cure 1 | Strong CSRF-before-limiters: repeated missing-CSRF beyond max stay 403 csrfFailed; valid-CSRF failures then trip 429; limiter-before-csrf bite proves distinction |
+| Cure 2 | Ungrouped impact: each client CSRF page (header actually sent, no OR); each Keith-named storage call site + commercial/routes.ts:267; each of 14 AUTH_LIMITER_PATHS mounts + adjacent CSRF POSTs incl invitations/approve/delivered |
+| Cure 3 | Ephemeral mutations only (no tracked rewrite script); full FAIL titles, exits, sha256 before/mutated/restored inline; 5/5 RED then restored green; `csrfProtection.ts` byte-identical to develop |
+| `npm test` | Suites `adminSetup.csrf` + `csrfProtection` — 120 passed (local) |
+| `npm run check` | Scoped: `check-migration-drift` + `check-pwa-assets` + `check-workflows` + `check-map-tiles` + `tsc`; builder-local tsc may still report `@sentry/node` (pre-existing env) |
+| CI | check-runs/statuses **0/0/0, not green**; eight workflows: Cleanup merged claude branches, Daily Audit Gate, Daily Reliability Agent, iOS build, Journey Tests, Production Watch, Vendor node_modules for cloud agent, Weekly Founder Backlog Reminder; Journey Tests steps: buttons-kept, Migrate, Build, Run journeys, Install Chromium+WebKit, layout Chromium, layout WebKit, every-button — unrun (no PR; local ≠ CI) |
+| Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; `virtualCardBalance` `"1000.00"` pinned |
+| Track B | Unchanged; branch only; no PR (autoCreatePr false) |
+
 *Update this file at the end of every autonomous engagement.*

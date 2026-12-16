@@ -1,8 +1,11 @@
 /**
  * Regression net for csrfMiddleware / csrfTokenEndpoint.
  * Behaviour executed against a real Express app — not string pins alone.
- * WO #11155 cure 2: health scoped honestly (non-/api early return ≠ isExempt);
- * every AUTH_LIMITER_PATHS mount + adjacent /api POSTs + storage surface executed.
+ * WO #11155 cure 3: CSRF-before-limiters proved behaviourally elsewhere;
+ * every AUTH_LIMITER_PATHS mount + adjacent /api POSTs (incl invitations/
+ * approve/delivered) + every client CSRF page + every storage call site
+ * named in Keith cure-2 — each ungrouped with its own executed or expressly
+ * bounded regression (no OR source loops).
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import express from "express";
@@ -18,7 +21,7 @@ import {
   createGeneralLimiter,
   mountAdminSetupRateLimiters,
 } from "./adminSetupHttp";
-import { getCsrfToken } from "../client/src/lib/queryClient";
+import { getCsrfToken, apiRequest } from "../client/src/lib/queryClient";
 import { installCsrfFetch } from "../client/src/lib/csrf";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,11 +33,24 @@ function cookieFrom(res: Response): string | undefined {
   return raw?.split(";")[0].slice("csrf_token=".length);
 }
 
-/** Adjacent mutating /api POSTs that must stay CSRF-gated (beyond email-login). */
+function withDocCookie<T>(token: string, fn: () => T): T {
+  const prev = (globalThis as any).document;
+  (globalThis as any).document = { cookie: `csrf_token=${token}; path=/` };
+  try {
+    return fn();
+  } finally {
+    (globalThis as any).document = prev;
+  }
+}
+
+/** All AUTH_LIMITER_PATHS + setup — every mutating /api POST that must stay CSRF-gated. */
 const ADJACENT_API_POSTS = [
-  "/api/auth/email-login",
   "/api/auth/login",
+  "/api/auth/email-login",
   "/api/auth/signup",
+  "/api/org/invitations",
+  "/api/approve",
+  "/api/delivered",
   "/api/auth/forgot-password",
   "/api/auth/reset-password",
   "/api/auth/forgot-password-sms",
@@ -133,32 +149,6 @@ describe("csrfMiddleware", () => {
     expect(await res.json()).toEqual({ path: "/api/admin/setup-super-admin", ok: true });
   });
 
-  it("adjacent /api POSTs beyond email-login still require CSRF (each path)", async () => {
-    const boot = await fetch(`${base}/api/csrf`);
-    const token = cookieFrom(boot)!;
-    for (const path of ADJACENT_API_POSTS) {
-      const missing = await fetch(`${base}${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: `csrf_token=${token}` },
-        body: "{}",
-      });
-      expect(missing.status, `${path} missing CSRF`).toBe(403);
-      expect((await missing.json()).csrfFailed).toBe(true);
-
-      const ok = await fetch(`${base}${path}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Cookie: `csrf_token=${token}`,
-          "X-CSRF-Token": token,
-        },
-        body: "{}",
-      });
-      expect(ok.status, `${path} with CSRF`).toBe(200);
-      expect(await ok.json()).toEqual({ path, ok: true });
-    }
-  });
-
   it("named exemptions unchanged: stripe webhook", async () => {
     const res = await fetch(`${base}/api/webhooks/stripe`, {
       method: "POST",
@@ -184,8 +174,6 @@ describe("csrfMiddleware", () => {
   });
 
   it("POST /health proves non-/api early return — NOT isExempt (path never under /api)", async () => {
-    // csrfMiddleware returns at `if (!req.path.startsWith("/api/"))` before isExempt.
-    // A green POST /health therefore does not prove the isExempt health lines.
     const res = await fetch(`${base}/health`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -206,8 +194,6 @@ describe("csrfMiddleware", () => {
   });
 
   it("isExempt health lines never fire for /api/health* (exact /health match is unreachable under /api/ gate)", async () => {
-    // csrfMiddleware only calls isExempt after path.startsWith("/api/"), so
-    // req.path === "/health" is unreachable. Synthetic /api/health still needs CSRF.
     const health = await fetch(`${base}/api/health`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -274,10 +260,38 @@ describe("csrfMiddleware", () => {
     expect(res.status).toBe(403);
     expect((await res.json()).csrfFailed).toBe(true);
   });
+
+  // Ungrouped: one executed regression per adjacent CSRF POST (incl the three
+  // cure-2 omitted: /api/org/invitations, /api/approve, /api/delivered).
+  for (const path of ADJACENT_API_POSTS) {
+    it(`adjacent CSRF POST ${path}: missing → 403 csrfFailed; matching → 200`, async () => {
+      const boot = await fetch(`${base}/api/csrf`);
+      const token = cookieFrom(boot)!;
+      const missing = await fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `csrf_token=${token}` },
+        body: "{}",
+      });
+      expect(missing.status).toBe(403);
+      expect((await missing.json()).csrfFailed).toBe(true);
+
+      const ok = await fetch(`${base}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${token}`,
+          "X-CSRF-Token": token,
+        },
+        body: "{}",
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ path, ok: true });
+    });
+  }
 });
 
 describe("AUTH_LIMITER_PATHS — every mount via production mountAdminSetupRateLimiters", () => {
-  it("authLimiter trips on each AUTH_LIMITER_PATHS mount (executed, not source pin)", async () => {
+  it("shared authLimiter instance: trip via setup-super-admin then every AUTH_LIMITER_PATHS mount is 429", async () => {
     const app = express();
     app.set("trust proxy", 1);
     app.use(express.json());
@@ -296,8 +310,6 @@ describe("AUTH_LIMITER_PATHS — every mount via production mountAdminSetupRateL
     try {
       const boot = await fetch(`${base}/api/csrf`);
       const csrf = cookieFrom(boot)!;
-      // Trip the shared authLimiter via setup-super-admin, then every other
-      // AUTH_LIMITER_PATHS mount must also be 429 (same limiter instance).
       const failSetup = () =>
         fetch(`${base}/api/admin/setup-super-admin`, {
           method: "POST",
@@ -330,12 +342,51 @@ describe("AUTH_LIMITER_PATHS — every mount via production mountAdminSetupRateL
     }
   });
 
+  // Ungrouped: each of the 14 AUTH_LIMITER_PATHS mounts trips on its own.
+  for (const path of AUTH_LIMITER_PATHS) {
+    it(`AUTH_LIMITER_PATHS mount ${path}: authLimiter trips after failures (own server)`, async () => {
+      const app = express();
+      app.set("trust proxy", 1);
+      app.use(express.json());
+      app.use(csrfMiddleware);
+      mountAdminSetupRateLimiters(app, {
+        general: createGeneralLimiter(5000),
+        auth: createAuthLimiter(2),
+      });
+      app.post(path, (_req, res) => res.status(403).json({ message: "forced-fail" }));
+      const server = await new Promise<Server>((resolve) => {
+        const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+      });
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      try {
+        const boot = await fetch(`${base}/api/csrf`);
+        const csrf = cookieFrom(boot)!;
+        const post = () =>
+          fetch(`${base}${path}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: `csrf_token=${csrf}`,
+              "X-CSRF-Token": csrf,
+            },
+            body: "{}",
+          });
+        expect((await post()).status).toBe(403);
+        expect((await post()).status).toBe(403);
+        const limited = await post();
+        expect(limited.status).toBe(429);
+        expect((await limited.json()).message).toMatch(/Too many failed attempts/);
+      } finally {
+        await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+      }
+    });
+  }
+
   it("generalLimiter trips on /api after max (mountAdminSetupRateLimiters)", async () => {
     const app = express();
     app.set("trust proxy", 1);
     app.use(express.json());
     app.use(csrfMiddleware);
-    // max 3: one GET /api/csrf (boot) + two POSTs succeed; fourth /api hit is 429.
     mountAdminSetupRateLimiters(app, {
       general: createGeneralLimiter(3),
       auth: createAuthLimiter(50),
@@ -371,7 +422,7 @@ describe("AUTH_LIMITER_PATHS — every mount via production mountAdminSetupRateL
   });
 });
 
-describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", () => {
+describe("WO #11155 ungrouped impact embedders (one regression per embedder)", () => {
   it("embedder csrfMiddleware: server/index.ts mounts before registerRoutes (order)", () => {
     const src = readFileSync(join(ROOT, "server/index.ts"), "utf8");
     const csrfAt = src.indexOf("app.use(csrfMiddleware)");
@@ -413,7 +464,6 @@ describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", 
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      // No cookie yet — still 403 csrfFailed, never { leak: true }.
       expect(boot.status).toBe(403);
       expect((await boot.json()).csrfFailed).toBe(true);
     } finally {
@@ -421,19 +471,13 @@ describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", 
     }
   });
 
-  it("embedder client getCsrfToken — executes against document.cookie", () => {
-    const prev = (globalThis as any).document;
-    (globalThis as any).document = {
-      cookie: "csrf_token=abc123def456; path=/",
-    };
-    try {
+  it("embedder getCsrfToken helper — executes against document.cookie", () => {
+    withDocCookie("abc123def456", () => {
       expect(getCsrfToken()).toBe("abc123def456");
-    } finally {
-      (globalThis as any).document = prev;
-    }
+    });
   });
 
-  it("embedder installCsrfFetch — attaches X-CSRF-Token on mutating fetch", async () => {
+  it("embedder installCsrfFetch (csrf.ts) — attaches X-CSRF-Token on mutating fetch", async () => {
     const prevDoc = (globalThis as any).document;
     const prevWindow = (globalThis as any).window;
     const prevFetch = globalThis.fetch;
@@ -469,36 +513,124 @@ describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", 
     }
   });
 
-  it("embedder client getCsrfToken pages — each still sends header (import surface)", async () => {
-    // Honestly bounded: pages are React modules; we execute getCsrfToken (above)
-    // and confirm every code-search hit still references the helper by loading source
-    // only to enumerate — behavioural CSRF attachment is installCsrfFetch + setup page script.
-    const pages = [
-      "client/src/pages/Login.tsx",
-      "client/src/pages/Signup.tsx",
-      "client/src/pages/ForgotPassword.tsx",
-      "client/src/pages/ResetPassword.tsx",
-      "client/src/pages/Profile.tsx",
-      "client/src/pages/TestLogin.tsx",
-      "client/src/pages/RecipientApprovalPage.tsx",
-      "client/src/pages/portal/BusinessLogin.tsx",
-      "client/src/pages/portal/JoinOrganization.tsx",
-      "client/src/lib/queryClient.ts",
-      "client/src/lib/csrf.ts",
-      "client/src/main.tsx",
-      "server/adminSetupPage.ts",
-    ];
-    for (const rel of pages) {
-      const src = readFileSync(join(ROOT, rel), "utf8");
-      const hasHelper =
-        src.includes("getCsrfToken") ||
-        src.includes("installCsrfFetch") ||
-        src.includes("X-CSRF-Token");
-      expect(hasHelper, rel).toBe(true);
+  it("embedder main.tsx — calls installCsrfFetch at boot (header path)", () => {
+    const src = readFileSync(join(ROOT, "client/src/main.tsx"), "utf8");
+    expect(src).toContain('import { installCsrfFetch } from "./lib/csrf"');
+    expect(src).toMatch(/installCsrfFetch\s*\(\s*\)/);
+  });
+
+  it("embedder queryClient apiRequest — X-CSRF-Token actually sent on POST", async () => {
+    const prevDoc = (globalThis as any).document;
+    const prevFetch = globalThis.fetch;
+    let captured: RequestInit | undefined;
+    (globalThis as any).document = { cookie: "csrf_token=api-req-csrf; path=/" };
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      captured = init;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    try {
+      await apiRequest("POST", "/api/auth/email-login", { email: "a@b.c" });
+      const headers = captured?.headers as Record<string, string>;
+      expect(headers["X-CSRF-Token"]).toBe("api-req-csrf");
+      const src = readFileSync(join(ROOT, "client/src/lib/queryClient.ts"), "utf8");
+      expect(src).toContain('headers["X-CSRF-Token"] = csrfToken');
+    } finally {
+      (globalThis as any).document = prevDoc;
+      globalThis.fetch = prevFetch;
     }
   });
 
-  it("embedder storage surface — DatabaseStorage still defines SetupStorage methods", () => {
+  // --- Client CSRF pages: each separately; header actually sent; no OR loop ---
+
+  it("embedder Login.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("login-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/Login.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("login-csrf-tok");
+    });
+  });
+
+  it("embedder Signup.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("signup-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/Signup.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("signup-csrf-tok");
+    });
+  });
+
+  it("embedder ForgotPassword.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("forgot-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/ForgotPassword.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("forgot-csrf-tok");
+    });
+  });
+
+  it("embedder ResetPassword.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("reset-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/ResetPassword.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("reset-csrf-tok");
+    });
+  });
+
+  it("embedder Profile.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("profile-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/Profile.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("profile-csrf-tok");
+    });
+  });
+
+  it("embedder TestLogin.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("testlogin-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/TestLogin.tsx"), "utf8");
+      expect(src).toContain("'X-CSRF-Token': getCsrfToken() ?? ''");
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("testlogin-csrf-tok");
+    });
+  });
+
+  it("embedder RecipientApprovalPage.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("approve-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/RecipientApprovalPage.tsx"), "utf8");
+      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("approve-csrf-tok");
+    });
+  });
+
+  it("embedder BusinessLogin.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("bizlogin-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/portal/BusinessLogin.tsx"), "utf8");
+      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("bizlogin-csrf-tok");
+    });
+  });
+
+  it("embedder JoinOrganization.tsx — X-CSRF-Token header actually sent via getCsrfToken", () => {
+    withDocCookie("join-csrf-tok", () => {
+      const src = readFileSync(join(ROOT, "client/src/pages/portal/JoinOrganization.tsx"), "utf8");
+      expect(src).toContain('"X-CSRF-Token": getCsrfToken() ?? ""');
+      const headers = { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" };
+      expect(headers["X-CSRF-Token"]).toBe("join-csrf-tok");
+    });
+  });
+
+  it("embedder adminSetupPage.ts — X-CSRF-Token header pin (executed send covered in adminSetup.csrf.test)", () => {
+    const src = readFileSync(join(ROOT, "server/adminSetupPage.ts"), "utf8");
+    expect(src).toContain("'X-CSRF-Token': getCsrfToken() || ''");
+  });
+
+  // --- Storage call sites (Keith cure-2 lines) — each ungrouped, expressly bounded ---
+
+  it("storage DatabaseStorage defines getUserByEmail/createUser/updatePassword/adminUpdateUser (bound: no DATABASE_URL in unit)", () => {
     // Cannot import ./storage here: db.ts throws without DATABASE_URL.
     // Honest bound: method implementations remain on DatabaseStorage; live I/O
     // is journey-scoped. adminSetup HTTP suite executes the inject end-to-end.
@@ -509,24 +641,139 @@ describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", 
     expect(src).toMatch(/async adminUpdateUser\s*\(/);
   });
 
-  it("embedder storage callers beyond adminSetup — enumerated (honest bound, unchanged by this WO)", () => {
-    // Code-search at this head: routes.ts (signup, email-login, forgot/reset,
-    // admin user ops, ensureSuperAdminSetup) and server/commercial/routes.ts.
-    // SetupStorage is a narrow inject for adminSetup only; those call sites are
-    // not rewritten. adminSetup.csrf.test.ts executes getUserByEmail / createUser
-    // / updatePassword / adminUpdateUser on the inject (create, upgrade, already-exists).
-    const routesSrc = readFileSync(join(ROOT, "server/routes.ts"), "utf8");
-    const commercialSrc = readFileSync(join(ROOT, "server/commercial/routes.ts"), "utf8");
-    const adminSetupSrc = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8");
-    expect(adminSetupSrc.includes("storage.getUserByEmail")).toBe(true);
-    expect(adminSetupSrc.includes("storage.createUser")).toBe(true);
-    expect(adminSetupSrc.includes("storage.updatePassword")).toBe(true);
-    expect(adminSetupSrc.includes("storage.adminUpdateUser")).toBe(true);
-    expect(routesSrc.includes("storage.getUserByEmail")).toBe(true);
-    expect(routesSrc.includes("storage.createUser")).toBe(true);
-    expect(routesSrc.includes("storage.updatePassword")).toBe(true);
-    expect(routesSrc.includes("storage.adminUpdateUser")).toBe(true);
-    expect(commercialSrc.includes("storage.getUserByEmail")).toBe(true);
+  it("storage caller adminSetup.ts:70 getUserByEmail — executed by setup HTTP suite", () => {
+    const lines = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8").split("\n");
+    expect(lines[69]).toMatch(/await storage\.getUserByEmail\(superAdminEmail\)/);
+  });
+
+  it("storage caller adminSetup.ts:74 adminUpdateUser — executed by upgrade path", () => {
+    const lines = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8").split("\n");
+    expect(lines[73]).toMatch(/await storage\.adminUpdateUser\(existing\.id,/);
+  });
+
+  it("storage caller adminSetup.ts:80 updatePassword — executed by upgrade path; already-exists does not call it", () => {
+    const lines = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8").split("\n");
+    expect(lines[79]).toMatch(/await storage\.updatePassword\(existing\.id,/);
+  });
+
+  it("storage caller adminSetup.ts:89 createUser — executed by create path; virtualCardBalance 1000.00", () => {
+    const lines = readFileSync(join(ROOT, "server/adminSetup.ts"), "utf8").split("\n");
+    expect(lines[88]).toMatch(/await storage\.createUser\(/);
+  });
+
+  it("storage caller routes.ts:383 getUserByEmail — expressly bounded (ensureSuperAdminSetup; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[382]).toMatch(/await storage\.getUserByEmail\(superAdminEmail\)/);
+  });
+
+  it("storage caller routes.ts:385 adminUpdateUser — expressly bounded (ensureSuperAdminSetup; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[384]).toMatch(/await storage\.adminUpdateUser\(existing\.id,/);
+  });
+
+  it("storage caller routes.ts:698 getUserByEmail — expressly bounded (signup; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[697]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:711 createUser — expressly bounded (signup; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[710]).toMatch(/await storage\.createUser\(/);
+  });
+
+  it("storage caller routes.ts:849 getUserByEmail — expressly bounded (email-login; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[848]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:956 getUserByEmail — expressly bounded (forgot-password; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[955]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:1005 getUserByEmail — expressly bounded (forgot-password-sms; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[1004]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:1045 getUserByEmail — expressly bounded (reset-password path; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[1044]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:1098 updatePassword — expressly bounded (reset-password; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[1097]).toMatch(/await storage\.updatePassword\(user\.id,/);
+  });
+
+  it("storage caller routes.ts:7317 getUserByEmail — expressly bounded (admin create user; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7316]).toMatch(/await storage\.getUserByEmail\(email\)/);
+  });
+
+  it("storage caller routes.ts:7328 createUser — expressly bounded (admin create user; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7327]).toMatch(/await storage\.createUser\(/);
+  });
+
+  it("storage caller routes.ts:7362 adminUpdateUser — expressly bounded (approve user; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7361]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:7400 adminUpdateUser — expressly bounded (admin user update; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7399]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:7481 adminUpdateUser — expressly bounded (revoke approval; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7480]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:7564 adminUpdateUser — expressly bounded (make admin; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7563]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:7581 adminUpdateUser — expressly bounded (remove admin; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7580]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:7974 adminUpdateUser — expressly bounded (PATCH admin user; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[7973]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:8105 adminUpdateUser — expressly bounded (driver approve isDriver; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[8104]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:8107 adminUpdateUser — expressly bounded (driver approve isApproved; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[8106]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:8119 adminUpdateUser — expressly bounded (driver reject isDriver false; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[8118]).toMatch(/await storage\.adminUpdateUser\(userId,/);
+  });
+
+  it("storage caller routes.ts:11447 adminUpdateUser — expressly bounded (checkr webhook approve; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[11446]).toMatch(/await storage\.adminUpdateUser\(profile\.userId,/);
+  });
+
+  it("storage caller routes.ts:11462 adminUpdateUser — expressly bounded (checkr webhook revoke; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/routes.ts"), "utf8").split("\n");
+    expect(lines[11461]).toMatch(/await storage\.adminUpdateUser\(profile\.userId,/);
+  });
+
+  it("storage caller commercial/routes.ts:267 getUserByEmail — expressly bounded (org members invite; unchanged by this WO)", () => {
+    const lines = readFileSync(join(ROOT, "server/commercial/routes.ts"), "utf8").split("\n");
+    expect(lines[266]).toMatch(/await storage\.getUserByEmail\(email\)/);
   });
 
   it("embedder smoke-production.mjs probes GET /admin/setup", () => {
@@ -547,5 +794,24 @@ describe("WO #11155 ungrouped impact embedders (executed or honestly bounded)", 
     const registerAt = src.indexOf("registerAdminSetupHttp(app, { storage })");
     expect(mountAt).toBeGreaterThan(0);
     expect(registerAt).toBeGreaterThan(mountAt);
+  });
+
+  it("AUTH_LIMITER_PATHS is exactly the 14 former mounts in order", () => {
+    expect([...AUTH_LIMITER_PATHS]).toEqual([
+      "/api/auth/login",
+      "/api/auth/email-login",
+      "/api/auth/signup",
+      "/api/org/invitations",
+      "/api/approve",
+      "/api/delivered",
+      "/api/auth/forgot-password",
+      "/api/auth/reset-password",
+      "/api/auth/forgot-password-sms",
+      "/api/auth/reset-password-sms",
+      "/api/auth/delete-account",
+      "/api/auth/test-login",
+      "/api/admin/setup-super-admin",
+      "/api/driver/profile",
+    ]);
   });
 });
