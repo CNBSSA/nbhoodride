@@ -94,7 +94,7 @@ export async function run({ base, db }) {
     // Specimen money to the cent, once: 2 × $40.00 = $80.00 rental, $250.00 deposit, young fee $0.00.
     check("specimen rental total is exactly $80.00 (2 × $40.00)", booked.json?.rentalTotal === "80.00" && booked.json?.days === 2, JSON.stringify({ days: booked.json?.days, rentalTotal: booked.json?.rentalTotal, dailyPrice: booked.json?.dailyPrice }));
     check("specimen deposit is exactly $250.00", booked.json?.deposit === "250.00", JSON.stringify(booked.json?.deposit));
-    check("specimen young-renter fee is exactly $0.00 (age ≥ 25)", String(booked.json?.youngRenterFee ?? "0.00") === "0.00", JSON.stringify(booked.json?.youngRenterFee));
+    check("specimen young-renter fee is exactly $0.00 (age ≥ 25)", booked.json?.youngRenterFee === "0.00", JSON.stringify(booked.json?.youngRenterFee));
     check("licence path is not among the car gallery photos", !(photos ?? []).includes(booked.json?.licenceImageUrl), JSON.stringify(photos));
     const pub = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
     const car = (pub.json ?? []).find((c) => c.id === carId);
@@ -139,7 +139,7 @@ export async function run({ base, db }) {
     await admin.req("POST", `/api/admin/rental/renters/${approved.id}/record`, { result: "cleared" });
     const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${okAsk.json?.id}/confirm`);
     check("after clearance, confirm works", confirmed.status === 200 && confirmed.json?.status === "confirmed", `${confirmed.status} ${confirmed.json?.message}`);
-    check("confirmed specimen still pins $80.00 / $250.00 / $0.00 young fee", confirmed.json?.rentalTotal === "80.00" && confirmed.json?.deposit === "250.00" && String(confirmed.json?.youngRenterFee ?? "0.00") === "0.00", JSON.stringify({ rentalTotal: confirmed.json?.rentalTotal, deposit: confirmed.json?.deposit, youngRenterFee: confirmed.json?.youngRenterFee }));
+    check("confirmed specimen still pins $80.00 / $250.00 / $0.00 young fee", confirmed.json?.rentalTotal === "80.00" && confirmed.json?.deposit === "250.00" && confirmed.json?.youngRenterFee === "0.00", JSON.stringify({ rentalTotal: confirmed.json?.rentalTotal, deposit: confirmed.json?.deposit, youngRenterFee: confirmed.json?.youngRenterFee }));
     // Collect neighbour through the shared harness Stripe stub pattern: Stripe is
     // armed with a fake key and no STRIPE_API_BASE_FOR_TESTS, so the API is
     // unreachable — the same safe boundary journey 30 proves. Successful collect
@@ -196,6 +196,34 @@ export async function run({ base, db }) {
       licenceNumber: "L1234567",
     });
     check("legacy image refused with named re-upload words", legBook.status === 400 && /cannot be used for a rental/i.test(legBook.json?.message ?? ""), JSON.stringify(legBook.json));
+
+    section("Foreign-owned valid db-upload → named re-upload (ownership, exact status/message)");
+    const foreignOwner = await mkUser("fox", { driver: true });
+    // Rider uploads a valid PNG into PG Ride's store; the approved driver's profile
+    // is pointed at that foreign path (shape-valid, ownership fails).
+    const foreignPath = await upload(rider);
+    check("foreign specimen: rider uploads a valid db-upload", !!foreignPath);
+    await db.query("UPDATE driver_profiles SET license_image_url=$2 WHERE user_id=$1", [foreignOwner.id, foreignPath]);
+    await db.query("DELETE FROM rental_renters WHERE user_id=$1", [foreignOwner.id]);
+    const forBook = await foreignOwner.session.req("POST", "/api/rent/bookings", {
+      carId, startsAt: inDays(22), endsAt: inDays(23),
+      dateOfBirth: yearsAgo(35), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-06-01",
+      licenceNumber: "F1234567",
+    });
+    check("foreign-owned valid db-upload refused with named re-upload (403)", forBook.status === 403 && /cannot be used for a rental/i.test(forBook.json?.message ?? ""), `${forBook.status} ${JSON.stringify(forBook.json)}`);
+
+    section("Wrong content-type on owned db-upload → named re-upload (exact status/message)");
+    const badType = await mkUser("bad", { driver: true });
+    const badId = String(badType.licence ?? "").split("/").pop();
+    check("wrong-content specimen has a db-upload id", !!badId && /^[0-9a-f-]{36}$/i.test(badId));
+    await db.query("UPDATE stored_objects SET content_type='text/html' WHERE id=$1", [badId]);
+    await db.query("DELETE FROM rental_renters WHERE user_id=$1", [badType.id]);
+    const badBook = await badType.session.req("POST", "/api/rent/bookings", {
+      carId, startsAt: inDays(24), endsAt: inDays(25),
+      dateOfBirth: yearsAgo(35), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-06-01",
+      licenceNumber: "B1234567",
+    });
+    check("wrong content-type refused with named re-upload (400)", badBook.status === 400 && /cannot be used for a rental/i.test(badBook.json?.message ?? ""), `${badBook.status} ${JSON.stringify(badBook.json)}`);
 
     section("Ordinary rider path still works; My rentals neighbour");
     const ordinary = await mkUser("rid");

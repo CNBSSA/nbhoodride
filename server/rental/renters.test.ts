@@ -1,7 +1,9 @@
 /**
  * Work #11376 — approved-driver licence reuse through saveRenterFacts and
- * renterSelfPayload. DB and verifiedStorePath are stubbed so these bite the
- * real helpers without Postgres; journey 76 covers the HTTP doors in CI.
+ * renterSelfPayload. DB is stubbed (including stored_objects so the real
+ * verifiedStorePath can look rows up); ./cars is NOT mocked — ownership and
+ * content-type legs exercise production verifiedStorePath. Journey 76 covers
+ * the HTTP doors in CI.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DRIVER_LICENCE_REUPLOAD_MESSAGE } from "@shared/driverLicenceReuse";
@@ -15,43 +17,47 @@ const BAD_TYPE_PATH = "/api/objects/db-upload/dddddddd-dddd-4ddd-8ddd-dddddddddd
 const state = vi.hoisted(() => ({
   renterRows: [] as any[],
   profile: null as any,
-  /** path → { ownerUserId, contentType } — ownership/content-type bite independently of shape. */
+  /** path → { ownerUserId, contentType } — fed to the real verifiedStorePath via stored_objects. */
   objects: {} as Record<string, { ownerUserId: string; contentType: string }>,
   /** When set, db.select for driver_profiles throws this (non-rental) error. */
   dbBoom: null as Error | null,
-  verified: vi.fn(async (raw: unknown, ownerUserId: string, opts: { allowPdf?: boolean; what: string }) => {
-    const text = String(raw ?? "").trim();
-    if (!text) throw Object.assign(new Error(`The ${opts.what} did not upload. Try again.`), { name: "RentalError", status: 400 });
-    let pathname = text;
-    try { pathname = new URL(text, "http://pgride.local").pathname; } catch { /* keep */ }
-    const m = /^\/api\/objects\/db-upload\/([0-9a-f-]{36})$/i.exec(pathname);
-    if (!m) throw Object.assign(new Error(`That ${opts.what} is not a file PG Ride uploaded.`), { name: "RentalError", status: 400 });
-    const path = `/api/objects/db-upload/${m[1]}`;
-    const obj = state.objects[path];
-    if (!obj) throw Object.assign(new Error(`The ${opts.what} did not upload. Try again.`), { name: "RentalError", status: 400 });
-    if (obj.ownerUserId !== ownerUserId) {
-      throw Object.assign(new Error(`That ${opts.what} is not yours.`), { name: "RentalError", status: 403 });
-    }
-    const ok = /^image\/(jpeg|png|webp|heic|gif)$/i.test(obj.contentType)
-      || (opts.allowPdf && obj.contentType === "application/pdf");
-    if (!ok) {
-      throw Object.assign(
-        new Error(`The ${opts.what} must be a photo${opts.allowPdf ? " or a PDF" : ""}.`),
-        { name: "RentalError", status: 400 },
-      );
-    }
-    return path;
-  }),
 }));
+
+/** Pull a UUID Param out of a drizzle eq(...) SQL condition. */
+function eqStringParam(condition: any): string | null {
+  const chunks = condition?.queryChunks;
+  if (!Array.isArray(chunks)) return null;
+  for (const c of chunks) {
+    if (c && typeof c === "object" && typeof c.value === "string" && /^[0-9a-f-]{36}$/i.test(c.value)) {
+      return c.value.toLowerCase();
+    }
+  }
+  return null;
+}
+
+function objectIdFromPath(path: string): string | null {
+  const m = /^\/api\/objects\/db-upload\/([0-9a-f-]{36})$/i.exec(path);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function storedObjectRows(filterId: string | null) {
+  const rows = Object.entries(state.objects).map(([path, obj]) => {
+    const id = objectIdFromPath(path);
+    return id ? { id, ownerUserId: obj.ownerUserId, contentType: obj.contentType } : null;
+  }).filter(Boolean) as Array<{ id: string; ownerUserId: string; contentType: string }>;
+  if (filterId) return rows.filter((r) => r.id === filterId);
+  return rows;
+}
 
 vi.mock("../db", () => {
   const rowsFor = (tableName: string) => {
     if (tableName === "driver_profiles") return state.profile ? [state.profile] : [];
     if (tableName === "rental_renters") return state.renterRows;
+    if (tableName === "stored_objects") return storedObjectRows(null);
     return [];
   };
   const selectFrom = (tableName: string) => {
-    const makeTerminal = () => {
+    const makeTerminal = (filterId: string | null = null) => {
       if (state.dbBoom && tableName === "driver_profiles") {
         const boom: any = {
           limit: async () => { throw state.dbBoom!; },
@@ -62,7 +68,7 @@ vi.mock("../db", () => {
         };
         return boom;
       }
-      const rows = rowsFor(tableName);
+      const rows = tableName === "stored_objects" ? storedObjectRows(filterId) : rowsFor(tableName);
       const out: any = Promise.resolve(rows);
       out.limit = async () => rows;
       out.orderBy = () => out;
@@ -70,7 +76,7 @@ vi.mock("../db", () => {
       return out;
     };
     const chain: any = {
-      where: () => makeTerminal(),
+      where: (condition?: any) => makeTerminal(tableName === "stored_objects" ? eqStringParam(condition) : null),
       limit: async () => {
         if (state.dbBoom && tableName === "driver_profiles") throw state.dbBoom;
         return rowsFor(tableName);
@@ -80,17 +86,20 @@ vi.mock("../db", () => {
     };
     return chain;
   };
+  const tableNameOf = (table: any): string => {
+    const keys = table ? Object.keys(table) : [];
+    if (keys.includes("dataBase64") || (keys.includes("contentType") && keys.includes("sizeBytes"))) {
+      return "stored_objects";
+    }
+    if (keys.includes("licenseImageUrl") || keys.includes("approvalStatus") || table?.approvalStatus || table?.licenseImageUrl) {
+      return "driver_profiles";
+    }
+    return "rental_renters";
+  };
   return {
     db: {
       select: () => ({
-        from: (table: any) => {
-          const cols = table;
-          const keys = cols ? Object.keys(cols) : [];
-          if (keys.includes("licenseImageUrl") || keys.includes("approvalStatus") || cols?.approvalStatus || cols?.licenseImageUrl) {
-            return selectFrom("driver_profiles");
-          }
-          return selectFrom("rental_renters");
-        },
+        from: (table: any) => selectFrom(tableNameOf(table)),
       }),
       insert: () => ({
         values: (v: any) => ({
@@ -126,33 +135,8 @@ vi.mock("../db", () => {
   };
 });
 
-vi.mock("./cars", async () => {
-  class RentalError extends Error {
-    status: number;
-    problems?: string[];
-    constructor(message: string, status = 400, problems?: string[]) {
-      super(message);
-      this.name = "RentalError";
-      this.status = status;
-      this.problems = problems;
-    }
-  }
-  return {
-    RentalError,
-    verifiedStorePath: async (raw: unknown, ownerUserId: string, opts: any) => {
-      try {
-        return await state.verified(raw, ownerUserId, opts);
-      } catch (err: any) {
-        if (err?.name === "RentalError") {
-          const e = new RentalError(err.message, err.status ?? 400);
-          throw e;
-        }
-        throw err;
-      }
-    },
-  };
-});
-
+// Real RentalError + verifiedStorePath (DB stub serves stored_objects). Do not
+// mirror-stub verifiedStorePath — ownership/content-type must bite the real path.
 const { saveRenterFacts, renterSelfPayload, resolveReusableDriverLicence, renterSelfView } = await import("./renters");
 const { RentalError } = await import("./cars");
 
@@ -176,7 +160,6 @@ beforeEach(() => {
   seedOwnedLicence("other-user", FOREIGN_PATH, "image/png");
   seedOwnedLicence("driver-1", PDF_PATH, "application/pdf");
   seedOwnedLicence("driver-1", BAD_TYPE_PATH, "text/html");
-  state.verified.mockClear();
 });
 
 describe("resolveReusableDriverLicence", () => {
@@ -317,6 +300,14 @@ describe("saveRenterFacts — approved driver upload waived", () => {
     await expect(saveRenterFacts("driver-1", { ...facts })).rejects.toMatchObject({
       message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
       status: 403,
+    });
+  });
+
+  it("wrong content-type on an owned db-upload is a named re-upload", async () => {
+    state.profile = { approvalStatus: "approved", isSuspended: false, licenseImageUrl: BAD_TYPE_PATH, licenseNumber: "D9999" };
+    await expect(saveRenterFacts("driver-1", { ...facts })).rejects.toMatchObject({
+      message: DRIVER_LICENCE_REUPLOAD_MESSAGE,
+      status: 400,
     });
   });
 });
