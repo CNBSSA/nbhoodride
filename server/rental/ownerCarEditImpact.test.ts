@@ -1,6 +1,6 @@
 /**
  * WO #11157 impact map — function-scoped embedder checks (funnel #836 verdict
- * 7758165969). Integration behaviour lives in journey 59; these pin pure rules
+ * 7758421996). Integration behaviour lives in journey 59; these pin pure rules
  * and per-function wiring. No production data is written.
  */
 import { readFileSync } from "node:fs";
@@ -342,11 +342,14 @@ describe("impact: OwnerCarForm (MyCars.tsx)", () => {
 });
 
 describe("impact: PhotoPicker (MyCars.tsx)", () => {
-  it("PhotoPicker is shared from RentalPanel", () => {
-    const my = read("client/src/components/rental/MyCars.tsx");
+  it("PhotoPicker is exported from RentalPanel", () => {
     const panel = read("client/src/components/admin/RentalPanel.tsx");
-    expect(my).toMatch(/PhotoPicker/);
     expect(panel).toMatch(/export function PhotoPicker/);
+  });
+  it("OwnerCarForm renders PhotoPicker with photos, setPhotos, and button-owner-photos", () => {
+    const body = compBody("client/src/components/rental/MyCars.tsx", "OwnerCarForm");
+    expect(body).toMatch(/<PhotoPicker photos=\{photos\} setPhotos=\{setPhotos\}/);
+    expect(body).toMatch(/data-testid="button-owner-photos"/);
   });
 });
 
@@ -354,8 +357,17 @@ describe("impact: DocUpload (MyCars.tsx)", () => {
   it("DocUpload wraps ObjectUploader for owner papers inside DocUpload body", () => {
     const body = compBody("client/src/components/rental/MyCars.tsx", "DocUpload");
     expect(body).toMatch(/ObjectUploader/);
-    const my = read("client/src/components/rental/MyCars.tsx");
-    expect(my).toMatch(/button-owner-doc-registration/);
+  });
+  it("OwnerCarForm wires all four owner paper slots", () => {
+    const body = compBody("client/src/components/rental/MyCars.tsx", "OwnerCarForm");
+    for (const id of [
+      "button-owner-doc-registration",
+      "button-owner-doc-insurance",
+      "button-owner-doc-inspection",
+      "button-owner-doc-ownership",
+    ]) {
+      expect(body).toContain(id);
+    }
   });
 });
 

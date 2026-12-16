@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WO #11157 cure 5 — temporary production source mutations outside npm test.
+ * WO #11157 cure 6 — temporary production source mutations outside npm test.
  * Snapshots exact bytes, mutates one wiring at a time, runs ownerCarEditImpact
  * vitest, parses the Tests summary (throws if missing), restores bytes from
  * the snapshot (never git checkout).
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const IMPACT_FILE = "server/rental/ownerCarEditImpact.test.ts";
 
-const RESTORED_SUMMARY = { failed: 0, passed: 42, skipped: 0, total: 42 };
+const RESTORED_SUMMARY = { failed: 0, passed: 44, skipped: 0, total: 44 };
 
 const CASES = [
   {
@@ -36,8 +36,8 @@ const CASES = [
     expectExit: 1,
     expectFailed: 1,
     expectPassed: 0,
-    expectSkipped: 41,
-    expectTotal: 42,
+    expectSkipped: 43,
+    expectTotal: 44,
     expectTestTitles: ["MyCars hides Edit and title opener while listed"],
   },
   {
@@ -58,8 +58,8 @@ const CASES = [
     expectExit: 1,
     expectFailed: 1,
     expectPassed: 0,
-    expectSkipped: 41,
-    expectTotal: 42,
+    expectSkipped: 43,
+    expectTotal: 44,
     expectTestTitles: ["updateCar scopes private owner with opts.ownerId"],
   },
   {
@@ -79,8 +79,8 @@ const CASES = [
     expectExit: 1,
     expectFailed: 1,
     expectPassed: 0,
-    expectSkipped: 41,
-    expectTotal: 42,
+    expectSkipped: 43,
+    expectTotal: 44,
     expectTestTitles: ["updateCar sets reviewStatus pending when owner changes reviewed fields"],
   },
 ];
@@ -153,7 +153,7 @@ for (const c of CASES) {
     const beforeText = before.toString("utf8");
     c.preCheck(beforeText);
     const mutated = c.apply(beforeText);
-    assertMutationPresent(mutated, c.id === "doorway" ? "setEditingId(c.id)" : c.id === "ownership" ? "if (false)" : "wo-11157-guard");
+    assertMutationPresent(mutated, c.id === "doorway" ? "{true && (" : c.id === "ownership" ? "if (false)" : "wo-11157-guard");
     writeFileSync(abs, mutated, "utf8");
 
     const red = runVitest(["-t", c.vitestFilter]);

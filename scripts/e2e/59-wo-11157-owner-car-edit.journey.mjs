@@ -361,8 +361,8 @@ export async function run({ base, db }) {
       JSON.stringify(collectedApprove.json),
     );
     check(
-      "collected leg admin approve status field",
-      typeof collectedApprove.json?.status === "string",
+      "collected leg admin approve status hidden",
+      collectedApprove.json?.status === "hidden",
       JSON.stringify(collectedApprove.json),
     );
     const collectedList = await owner.req("PATCH", `/api/rent/my-cars/${carId}`, { status: "listed" });
