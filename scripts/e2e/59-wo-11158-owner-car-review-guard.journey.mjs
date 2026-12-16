@@ -93,6 +93,11 @@ export async function run({ base, db, server }) {
       earlyApprove.status === 200 && earlyApprove.json?.reviewStatus === "approved" && (earlyApprove.json?.problems ?? []).length === 0 && earlyApprove.json?.ownerCanListNow === false,
       JSON.stringify({ s: earlyApprove.status, p: earlyApprove.json?.problems, list: earlyApprove.json?.ownerCanListNow }),
     );
+    check(
+      "early approve leaves car hidden with reviewNote null and hiddenReason null exactly",
+      earlyApprove.json?.status === "hidden" && earlyApprove.json?.reviewNote === null && earlyApprove.json?.hiddenReason === null,
+      JSON.stringify({ st: earlyApprove.json?.status, note: earlyApprove.json?.reviewNote, hr: earlyApprove.json?.hiddenReason }),
+    );
 
     const listNoPayout = await owner.req("PATCH", `/api/rent/my-cars/${fullId}`, { status: "listed" });
     check(
@@ -136,6 +141,11 @@ export async function run({ base, db, server }) {
       "approve after owner fixed papers returns ownerCanListNow true with approved and empty problems",
       readyApprove.status === 200 && readyApprove.json?.reviewStatus === "approved" && readyApprove.json?.ownerCanListNow === true && (readyApprove.json?.problems ?? []).length === 0,
       JSON.stringify(readyApprove.json),
+    );
+    check(
+      "ready approve leaves car hidden with reviewNote null and hiddenReason null exactly",
+      readyApprove.json?.status === "hidden" && readyApprove.json?.reviewNote === null && readyApprove.json?.hiddenReason === null,
+      JSON.stringify({ st: readyApprove.json?.status, note: readyApprove.json?.reviewNote, hr: readyApprove.json?.hiddenReason }),
     );
 
     const listed = await owner.req("PATCH", `/api/rent/my-cars/${fullId}`, { status: "listed" });

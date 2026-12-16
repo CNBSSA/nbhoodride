@@ -125,7 +125,9 @@ export async function reviewOwnerCar(carId: string, body: any) {
   }
   const [car] = await db.update(rentalCars).set({
     reviewStatus: decision, reviewNote: note || null, updatedAt: now,
-    ...(decision === "rejected" ? { status: "hidden", hiddenReason: `Sent back by PG Ride: ${note}` } : {}),
+    ...(decision === "rejected"
+      ? { status: "hidden", hiddenReason: `Sent back by PG Ride: ${note}` }
+      : { hiddenReason: null }),
   }).where(eq(rentalCars.id, carId)).returning();
   const problems = qualificationProblems(car, now);
   const payout = car.ownerUserId ? await getOwnerPayout(car.ownerUserId) : null;

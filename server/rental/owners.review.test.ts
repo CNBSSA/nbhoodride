@@ -38,6 +38,11 @@ describe("reviewOwnerCar approve guard (owners.ts reviewOwnerCar only)", () => {
     expect(body).toMatch(/This car cannot be listed yet\./);
     expect(body.indexOf("ownerCarQualificationBlockersForApprove")).toBeLessThan(body.indexOf("db.update"));
   });
+  it("clears hiddenReason on approve without changing status in the update (send-back path unchanged)", () => {
+    expect(body).toMatch(
+      /\.\.\.\(decision === "rejected"\s*\?\s*\{ status: "hidden", hiddenReason: `Sent back by PG Ride: \$\{note\}` \}\s*:\s*\{ hiddenReason: null \}\)/,
+    );
+  });
 });
 
 describe("reviewOwnerCar approve guard (ownerCarQualificationBlockersForApprove)", () => {
