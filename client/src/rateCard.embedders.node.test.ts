@@ -29,8 +29,8 @@ describe("embedder: client/src/components/JoinScheduleModal.tsx", () => {
 
 describe("embedder: client/src/components/RideBookingModal.tsx", () => {
   const src = readClient("./components/RideBookingModal.tsx");
-  it("calls POST /api/rides/calculate-fare for quotes", () => {
-    expect(src).toMatch(/\/api\/rides\/calculate-fare/);
+  it("calls POST /api/rides/calculate-fare through apiRequest", () => {
+    expect(src).toContain("apiRequest('POST', '/api/rides/calculate-fare', {");
   });
   it("does not price rides with a local estimateFare tariff", () => {
     expect(src).not.toMatch(/function estimateFare\(/);
@@ -40,22 +40,22 @@ describe("embedder: client/src/components/RideBookingModal.tsx", () => {
 
 describe("embedder: client/src/components/MultiStopBookingSheet.tsx", () => {
   const src = readClient("./components/MultiStopBookingSheet.tsx");
-  it("calls POST /api/rides/calculate-fare for multi-stop quotes", () => {
-    expect(src).toMatch(/\/api\/rides\/calculate-fare/);
+  it("calls POST /api/rides/calculate-fare through apiRequest", () => {
+    expect(src).toContain('apiRequest("POST", "/api/rides/calculate-fare", { distance, duration });');
   });
 });
 
 describe("embedder: client/src/components/ScheduleRideModal.tsx", () => {
   const src = readClient("./components/ScheduleRideModal.tsx");
-  it("calls POST /api/rides/calculate-fare for scheduled quotes", () => {
-    expect(src).toMatch(/\/api\/rides\/calculate-fare/);
+  it("calls POST /api/rides/calculate-fare through apiRequest", () => {
+    expect(src).toContain("apiRequest('POST', '/api/rides/calculate-fare', { distance, duration, driverId });");
   });
 });
 
 describe("embedder: client/src/components/SharedScheduleSheet.tsx", () => {
   const src = readClient("./components/SharedScheduleSheet.tsx");
-  it("calls POST /api/rides/calculate-fare for shared scheduled quotes", () => {
-    expect(src).toMatch(/\/api\/rides\/calculate-fare/);
+  it("calls POST /api/rides/calculate-fare through apiRequest", () => {
+    expect(src).toContain('apiRequest("POST", "/api/rides/calculate-fare", { distance, duration });');
   });
 });
 

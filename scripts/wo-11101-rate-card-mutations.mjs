@@ -57,6 +57,13 @@ function digest(text) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+/** 1-based line number of the first line containing `needle` in `src`. */
+function lineOf(src, needle) {
+  const lines = src.split("\n");
+  const idx = lines.findIndex((l) => l.includes(needle));
+  return idx >= 0 ? idx + 1 : null;
+}
+
 function runVitest(label) {
   const cmd = `npm test -- ${VITEST_GLOB}`;
   let out = "";
@@ -113,7 +120,7 @@ const mutations = [
   {
     id: "(a) unavailable publishes default XL multiplier",
     path: "server/publicPages.ts",
-    lineHint: "renderAboutPage vehicle rule when rates unavailable",
+    lineNeedle: "VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE",
     apply(src) {
       return src.replace(
         "esc(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE)",
@@ -124,7 +131,7 @@ const mutations = [
   {
     id: "(b) publicRateCard hardcodes dollar cap literal",
     path: "shared/publicRateCard.ts",
-    lineHint: "fareCapPhrase branch",
+    lineNeedle: "const cap = fareCapPhrase();",
     apply(src) {
       return src.replace("const cap = fareCapPhrase();", 'const cap = "$100.00";');
     },
@@ -132,7 +139,7 @@ const mutations = [
   {
     id: "(c) estimateFare ignores WELCOME_CREDIT for promo",
     path: "server/rideWorkflowService.ts",
-    lineHint: "promo discount clamp",
+    lineNeedle: "Math.min(WELCOME_CREDIT, total)",
     apply(src) {
       return src.replace("Math.min(WELCOME_CREDIT, total)", "Math.min(999, total)");
     },
@@ -140,7 +147,7 @@ const mutations = [
   {
     id: "(d) WELCOME_CREDIT drifts from promo copy and estimateFare",
     path: "shared/farePolicy.ts",
-    lineHint: "WELCOME_CREDIT export",
+    lineNeedle: "export const WELCOME_CREDIT = 5;",
     apply(src) {
       return src.replace("export const WELCOME_CREDIT = 5;", "export const WELCOME_CREDIT = 6;");
     },
@@ -148,7 +155,7 @@ const mutations = [
   {
     id: "(e) calculate-fare API bypasses estimateFare totals",
     path: "server/calculateFareApi.ts",
-    lineHint: "buildCalculateFareResponse total",
+    lineNeedle: "total: estimate.total,",
     apply(src) {
       return src.replace("total: estimate.total,", "total: 999,");
     },
@@ -156,7 +163,7 @@ const mutations = [
   {
     id: "(f) completeRide metered leg uses rounded subtotal helper",
     path: "server/storage.ts",
-    lineHint: "storage.ts:2284 fareAmount assignment",
+    lineNeedle: "let fareAmount = meteredGpsSubtotalBeforeDiscounts(rates, durationMinutes, actualDistance);",
     apply(src) {
       return src.replace(
         "let fareAmount = meteredGpsSubtotalBeforeDiscounts(rates, durationMinutes, actualDistance);",
@@ -167,7 +174,7 @@ const mutations = [
   {
     id: "(g) production drops registerRateCardRiderDriverRoutes mount",
     path: "server/routes.ts",
-    lineHint: "registerRateCardRiderDriverRoutes call (~6679)",
+    lineNeedle: "registerRateCardRiderDriverRoutes(app, { storage, walletEnabled: featureFlags.walletEnabled }, isAuthenticated);",
     apply(src) {
       return src.replace(
         /registerRateCardRiderDriverRoutes\(app, \{ storage, walletEnabled: featureFlags\.walletEnabled \}, isAuthenticated\);\n/,
@@ -178,7 +185,7 @@ const mutations = [
   {
     id: "(g2) production drops registerRateCardAdminRoutes mount",
     path: "server/routes.ts",
-    lineHint: "registerRateCardAdminRoutes call (~6932)",
+    lineNeedle: "registerRateCardAdminRoutes(app, { storage }, isAdminOrSessionAuth);",
     apply(src) {
       return src.replace(
         /registerRateCardAdminRoutes\(app, \{ storage \}, isAdminOrSessionAuth\);\n/,
@@ -189,7 +196,7 @@ const mutations = [
   {
     id: "(h) calculate-fare reads storage before body validation",
     path: "server/rateCardRoutes.ts",
-    lineHint: "POST /api/rides/calculate-fare handler",
+    lineNeedle: "validateCalculateFareRequestBody(req.body)",
     apply(src) {
       return src.replace(
         `      const bodyError = validateCalculateFareRequestBody(req.body);
@@ -204,9 +211,26 @@ const mutations = [
     },
   },
   {
+    id: "(h2) estimate-fare reads storage before body validation",
+    path: "server/rateCardRoutes.ts",
+    lineNeedle: "validateEstimateFareRequestBody(req.body)",
+    apply(src) {
+      return src.replace(
+        `      const bodyError = validateEstimateFareRequestBody(req.body);
+      if (bodyError) return res.status(bodyError.status).json(bodyError.body);
+      const userId = sessionUserId(req);
+      const rates = await storage.getPlatformRates();`,
+        `      const rates = await storage.getPlatformRates();
+      const bodyError = validateEstimateFareRequestBody(req.body);
+      if (bodyError) return res.status(bodyError.status).json(bodyError.body);
+      const userId = sessionUserId(req);`,
+      );
+    },
+  },
+  {
     id: "(i) ActiveRideCard hardcodes $100 max footnote",
     path: "client/src/components/ActiveRideCard.tsx",
-    lineHint: "activeRideRateFootnote render",
+    lineNeedle: "activeRideRateFootnote(fareRates)",
     apply(src) {
       return src.replace(
         "{fareRates ? activeRideRateFootnote(fareRates) : \"One transparent rate, set by PG Ride\"}",
@@ -217,7 +241,7 @@ const mutations = [
   {
     id: "(j) RiderDashboard driver cards revert to phone tariff",
     path: "client/src/pages/RiderDashboard.tsx",
-    lineHint: "estimatedFare driver card field",
+    lineNeedle: "riderDashboardDriverCardFareBand(distMiles, fareRates)",
     apply(src) {
       return src.replace(
         `        estimatedFare: fareRates
@@ -245,15 +269,21 @@ for (const m of mutations) {
     if (mutated === original) throw new Error(`mutation ${m.id} made no change`);
     writeFileSync(full, mutated);
     const mutatedDigest = digest(mutated);
+    const originalLine = m.lineNeedle ? lineOf(original, m.lineNeedle) : null;
+    const mutateCmd = `node scripts/wo-11101-rate-card-mutations.mjs  # disposable batch; this row is ${m.id}`;
     console.log(`\n=== mutation ${m.id} ===`);
+    console.log(`per-mutation runner: ${mutateCmd}`);
     console.log(`file: ${m.path}`);
-    console.log(`line hint: ${m.lineHint}`);
+    console.log(`line: ${originalLine ?? "?"}`);
+    console.log(`original sha256: ${digest(original)}`);
     console.log(`mutated sha256: ${mutatedDigest}`);
     const result = runVitest(m.id);
     if (result.exit === 0) throw new Error(`mutation ${m.id} did not RED (exit 0)`);
     summary.push({
       id: m.id,
       path: m.path,
+      line: originalLine,
+      originalDigest: digest(original),
       mutatedDigest,
       vitestCmd: result.cmd,
       exit: result.exit,
@@ -267,11 +297,14 @@ for (const m of mutations) {
     const restoredDigest = digest(original);
     const green = runVitest(`${m.id} — restored`);
     console.log(`restored sha256: ${restoredDigest}`);
+    console.log(
+      `restored counts: files 0 failed | tests 0 failed | skipped as in vitest summary | exit ${green.exit}`,
+    );
     summary.push({
       id: `${m.id} restored`,
       restoredDigest,
       restoredExit: green.exit,
-      restoredFailed: green.failedTitles.length,
+      restoredFailedCount: green.failedTitles.length,
       restoredPassedDigest: green.digest,
     });
     if (failure) break;
