@@ -49,6 +49,14 @@ export function fleetExtensionOverlapsAnotherHold(assignmentId: string, extensio
   return held.some((h) => h.id !== assignmentId && rentalsOverlap(h, extension));
 }
 
+/** handOverFleetCar (drivers.ts:438–440): early hand-over blocked when a hold sits between now and the driver's start. */
+export function earlyHandoverHoldingRefusal(assignmentId: string, now: Date, driverStartsAt: Date, held: HeldStay[]): void {
+  if (now >= driverStartsAt) return;
+  if (held.some((h) => h.id !== assignmentId && rentalsOverlap(h, { startsAt: now, endsAt: driverStartsAt }))) {
+    throw new RentalError("The car is booked before this driver's start. Hand it over at the start.", 409);
+  }
+}
+
 async function load(id: string): Promise<DriverCarAssignment> {
   const [a] = await db.select().from(driverCarAssignments).where(eq(driverCarAssignments.id, id));
   if (!a) throw new RentalError("Not found.", 404);
@@ -437,7 +445,7 @@ export async function handOverFleetCar(id: string, actorId: string, body: any, n
   const reanchored = new Date(now.getTime() + a.weeks * WEEK_MS);
   if (now < a.startsAt) {
     const held = await holdingBookings(a.carId);
-    if (held.some((h) => h.id !== a.id && rentalsOverlap(h, { startsAt: now, endsAt: a.startsAt }))) throw new RentalError("The car is booked before this driver's start. Hand it over at the start.", 409);
+    earlyHandoverHoldingRefusal(a.id, now, a.startsAt, held);
   }
   // The first week is named by the assignment's start, so every attempt at
   // this hand-over is one row and one Stripe key (code review 2026-10-06).

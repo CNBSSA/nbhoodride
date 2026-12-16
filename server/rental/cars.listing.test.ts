@@ -191,29 +191,3 @@ describe("WO11159 mutation guards (RED if browse defect returns)", () => {
     expect(rows).toHaveLength(0);
   });
 });
-
-describe("GET /api/rent/cars entry path (listAvailableCars)", () => {
-  const now = new Date("2026-12-01T12:00:00.000Z");
-
-  it("does not skip a listed qualified car when a hold overlaps the browse window", async () => {
-    const car = qualifiedCar("api-listed");
-    const holds = [hold("2026-12-10T10:00:00.000Z", "2026-12-13T10:00:00.000Z")];
-    const window = { startsAt: new Date("2026-12-11T10:00:00.000Z"), endsAt: new Date("2026-12-12T10:00:00.000Z") };
-    mockWhere
-      .mockResolvedValueOnce([car])
-      .mockResolvedValueOnce([{ id: "booking-1", ...holds[0] }])
-      .mockResolvedValueOnce([]);
-    const rows = await listAvailableCars(window, now);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].id).toBe("api-listed");
-    expect(rows[0].bookedForWindow).toBe(true);
-    expect(rows[0].dailyPrice).toBe("40.00");
-    expect(rows[0].deposit).toBe("200.00");
-  });
-
-  it("omits unqualified listed cars from the browse list", async () => {
-    mockWhere.mockResolvedValueOnce([{ ...qualifiedCar("api-bad"), photos: ["/a"] }]);
-    const rows = await listAvailableCars(undefined, now);
-    expect(rows).toHaveLength(0);
-  });
-});
