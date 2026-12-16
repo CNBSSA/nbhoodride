@@ -18,6 +18,7 @@ import { csrfMiddleware } from "./csrfProtection";
 import { getAdminSetupPageHtml } from "./adminSetupPage";
 import { handleSetupSuperAdmin, type SetupStorage } from "./adminSetup";
 import {
+  AUTH_LIMITER_PATHS,
   createAuthLimiter,
   createGeneralLimiter,
   mountAdminSetupRateLimiters,
@@ -110,15 +111,23 @@ async function listenProductionSetupApp(opts: {
   return { server, base };
 }
 
-describe("production registration seam (registerRoutes uses registerAdminSetupHttp)", () => {
-  it("routes.ts imports and calls registerAdminSetupHttp (not an inline hand-remount)", () => {
+describe("production registration seam (registerRoutes uses the same mount helper)", () => {
+  it("routes.ts calls mountAdminSetupRateLimiters then registerAdminSetupHttp (production mount)", () => {
     const routesSrc = readFileSync(join(ROOT, "server/routes.ts"), "utf8");
     expect(routesSrc).toMatch(/from\s+["']\.\/adminSetupHttp["']/);
+    expect(routesSrc).toContain("mountAdminSetupRateLimiters");
     expect(routesSrc).toContain("registerAdminSetupHttp(app, { storage })");
     expect(routesSrc).toContain("createGeneralLimiter()");
     expect(routesSrc).toContain("createAuthLimiter()");
     expect(routesSrc).not.toMatch(/app\.get\(\s*['"]\/admin\/setup['"]/);
     expect(routesSrc).not.toMatch(/app\.post\(\s*['"]\/api\/admin\/setup-super-admin['"]/);
+    // No hand-remount of general/auth paths — the helper owns them.
+    expect(routesSrc).not.toMatch(/app\.use\(\s*['"]\/api['"]\s*,\s*generalLimiter\s*\)/);
+    expect(routesSrc).not.toMatch(/app\.use\(\s*['"]\/api\/admin\/setup-super-admin['"]\s*,\s*authLimiter\s*\)/);
+    const mountAt = routesSrc.indexOf("mountAdminSetupRateLimiters(app,");
+    const registerAt = routesSrc.indexOf("registerAdminSetupHttp(app, { storage })");
+    expect(mountAt).toBeGreaterThan(0);
+    expect(registerAt).toBeGreaterThan(mountAt);
   });
 
   it("server/index.ts mounts csrfMiddleware before registerRoutes", () => {
@@ -127,6 +136,149 @@ describe("production registration seam (registerRoutes uses registerAdminSetupHt
     const routesAt = indexSrc.indexOf("await registerRoutes(app)");
     expect(csrfAt).toBeGreaterThan(0);
     expect(routesAt).toBeGreaterThan(csrfAt);
+  });
+
+  it("AUTH_LIMITER_PATHS enumerates every former routes.ts auth mount including setup", () => {
+    expect([...AUTH_LIMITER_PATHS]).toEqual([
+      "/api/auth/login",
+      "/api/auth/email-login",
+      "/api/auth/signup",
+      "/api/org/invitations",
+      "/api/approve",
+      "/api/delivered",
+      "/api/auth/forgot-password",
+      "/api/auth/reset-password",
+      "/api/auth/forgot-password-sms",
+      "/api/auth/reset-password-sms",
+      "/api/auth/delete-account",
+      "/api/auth/test-login",
+      "/api/admin/setup-super-admin",
+      "/api/driver/profile",
+    ]);
+  });
+});
+
+describe("CSRF → limiters → route order (behavioural; mount-after-route must bite)", () => {
+  it("production order: csrfMiddleware then mountAdminSetupRateLimiters then registerAdminSetupHttp — authLimiter trips", async () => {
+    const storage = memoryStorage();
+    const app = express();
+    app.set("trust proxy", 1);
+    app.use(express.json({ limit: "1mb" }));
+    app.use(csrfMiddleware);
+    mountAdminSetupRateLimiters(app, {
+      general: createGeneralLimiter(1000),
+      auth: createAuthLimiter(2),
+    });
+    registerAdminSetupHttp(app, {
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      hashRounds: 4,
+    });
+    const server = await new Promise<Server>((resolve) => {
+      const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const boot = await fetch(`${base}/admin/setup`);
+      const csrf = cookieFrom(boot)!;
+      const post = () =>
+        fetch(`${base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+            "X-CSRF-Token": csrf,
+          },
+          body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+        });
+      expect((await post()).status).toBe(403);
+      expect((await post()).status).toBe(403);
+      const limited = await post();
+      expect(limited.status).toBe(429);
+      expect((await limited.json()).message).toMatch(/Too many failed attempts/);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("mount-after-route mutation bite: registerAdminSetupHttp before mountAdminSetupRateLimiters — authLimiter never trips", async () => {
+    const storage = memoryStorage();
+    const app = express();
+    app.set("trust proxy", 1);
+    app.use(express.json({ limit: "1mb" }));
+    app.use(csrfMiddleware);
+    // WRONG ORDER — route registered before limiter (the production mutation that must bite).
+    registerAdminSetupHttp(app, {
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      hashRounds: 4,
+    });
+    mountAdminSetupRateLimiters(app, {
+      general: createGeneralLimiter(1000),
+      auth: createAuthLimiter(2),
+    });
+    const server = await new Promise<Server>((resolve) => {
+      const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const boot = await fetch(`${base}/admin/setup`);
+      const csrf = cookieFrom(boot)!;
+      const statuses: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const res = await fetch(`${base}/api/admin/setup-super-admin`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `csrf_token=${csrf}`,
+            "X-CSRF-Token": csrf,
+          },
+          body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+        });
+        statuses.push(res.status);
+      }
+      // Route handler ends the request before the late-mounted limiter runs.
+      expect(statuses.every((s) => s === 403)).toBe(true);
+      expect(statuses.includes(429)).toBe(false);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("missing CSRF still 403 before limiter/route body runs (CSRF precedes limiters)", async () => {
+    const storage = memoryStorage();
+    const boot = await listenProductionSetupApp({
+      storage,
+      env: {
+        SUPER_ADMIN_SETUP_TOKEN: DISP_TOKEN,
+        SUPER_ADMIN_EMAIL: DISP_EMAIL,
+      } as NodeJS.ProcessEnv,
+      authMax: 1,
+      generalMax: 1000,
+    });
+    try {
+      const csrfRes = await fetch(`${boot.base}/admin/setup`);
+      const csrf = cookieFrom(csrfRes)!;
+      // No X-CSRF-Token — csrfMiddleware must refuse with 403 csrfFailed, not 429.
+      const res = await fetch(`${boot.base}/api/admin/setup-super-admin`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `csrf_token=${csrf}`,
+        },
+        body: JSON.stringify({ token: "wrong", password: DISP_PASSWORD }),
+      });
+      expect(res.status).toBe(403);
+      expect((await res.json()).csrfFailed).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => boot.server.close((e) => (e ? reject(e) : resolve())));
+    }
   });
 });
 

@@ -9,6 +9,7 @@ import { csrfTokenEndpoint } from "./csrfProtection";
 import {
   createAuthLimiter,
   createGeneralLimiter,
+  mountAdminSetupRateLimiters,
   registerAdminSetupHttp,
 } from "./adminSetupHttp";
 import * as passwordPolicy from "./passwordPolicy";
@@ -563,26 +564,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     message: { message: "Too many uploads in the last hour. Please try again later." },
   });
 
-  app.use('/api', generalLimiter);
-  app.use('/api/auth/login', authLimiter);
-  app.use('/api/auth/email-login', authLimiter);
-  app.use('/api/auth/signup', authLimiter);
-  app.use('/api/org/invitations', authLimiter);
-  app.use('/api/approve', authLimiter);
-  app.use('/api/delivered', authLimiter);
-  app.use('/api/auth/forgot-password', authLimiter);
-  app.use('/api/auth/reset-password', authLimiter);
-  app.use('/api/auth/forgot-password-sms', authLimiter);
-  app.use('/api/auth/reset-password-sms', authLimiter);
-  // Password-confirmation endpoint — same throttle as login so a hijacked
-  // session can't brute-force the password through it.
-  app.use('/api/auth/delete-account', authLimiter);
-  app.use('/api/auth/test-login', authLimiter);
-  app.use('/api/admin/setup-super-admin', authLimiter);
-  // R-M4: rate-limit driver profile creation. POST creates the row;
-  // PUT updates document URLs after upload. Both share the same auth
-  // limiter to prevent abuse / accidental loops from a buggy client.
-  app.use('/api/driver/profile', authLimiter);
+  // Same helper wiring tests execute — general + every AUTH_LIMITER_PATHS mount
+  // in production order (login → … → setup-super-admin → driver/profile).
+  // Must run before registerAdminSetupHttp or the auth limiter never trips.
+  mountAdminSetupRateLimiters(app, { general: generalLimiter, auth: authLimiter });
   app.use('/api/ai', aiLimiter);
 
   // CSRF: client can ping this once at boot to make sure a token cookie is

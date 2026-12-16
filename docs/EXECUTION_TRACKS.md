@@ -358,4 +358,19 @@ Decisions, credentials, or approvals only you can provide. Agent prepares; you f
 | Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; creation `virtualCardBalance` `"1000.00"` pinned |
 | Track B | Unchanged; no PR (autoCreatePr false) |
 
+### WO #11155 Keith Gate 1 cure 2 (proof-only blockers) — Post-implementation audit (2026-12-16)
+
+| Gate | Result |
+|------|--------|
+| Refs at start | `wo-11155` `c35653899a9ac780ab6acb387dbc61d786ad352f`; develop `f7419f74a7ae1e539c6767c58dd67760d6bbbe20`; main `1f2a12ee85287d42e172ebf0b78e1bb9f6663f40` — matched; not moved |
+| Blockers reproduced | (1) `mountAdminSetupRateLimiters` tests-only; (2) POST /health vacuous for isExempt; impact `toContain` pins; (3) mutation FAIL titles ellipsized / digests absent |
+| Cure A | `routes.ts` calls `mountAdminSetupRateLimiters` (all `AUTH_LIMITER_PATHS` + general); CSRF→limiters→route behavioural; mount-after-route mutation bites |
+| Cure B | Health scoped as non-/api early return (not isExempt); `/api/health*` still CSRF-gated; every auth mount + adjacent POSTs executed; storage callers enumerated with honest bounds |
+| Cure C | Ephemeral `/tmp` mutations; full FAIL titles, digests before/after, transcripts in artifacts; 6/6 RED then restored; `csrfProtection.ts` byte-identical to develop |
+| `npm test` | Pass — 726 |
+| `npm run check` | Exit 1 — only three `@sentry/node` errors in `server/errorReporting.ts` (builder env; unchanged scope) |
+| CI | check-runs/statuses **0/0/0, not green**; eight workflows named; Journey Tests unrun (no PR; local ≠ CI) |
+| Accounting | N/A — trial balance / s86(4) LPFF/Fidelity Fund; `virtualCardBalance` `"1000.00"` pinned |
+| Track B | Unchanged; branch only; no PR (autoCreatePr false) |
+
 *Update this file at the end of every autonomous engagement.*

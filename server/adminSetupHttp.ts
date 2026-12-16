@@ -1,8 +1,9 @@
 /**
  * Production Super Admin setup HTTP registration.
  *
- * registerRoutes() mounts this — tests must call the same function, not a
- * hand-remount of handlers. Rate-limiter factories match routes.ts so
+ * registerRoutes() mounts rate limiters via mountAdminSetupRateLimiters and
+ * registers handlers via registerAdminSetupHttp — tests must call the same
+ * exports (not a hand-remount). Limiter factories match production configs so
  * generalLimiter / authLimiter behaviour is exercised against real mounts.
  */
 import type { Express, Request, Response } from "express";
@@ -15,6 +16,27 @@ export type AdminSetupHttpDeps = {
   env?: NodeJS.ProcessEnv;
   hashRounds?: number;
 };
+
+/**
+ * Auth paths that share authLimiter — exact order historically mounted in
+ * registerRoutes (login → … → setup-super-admin → driver/profile).
+ */
+export const AUTH_LIMITER_PATHS = [
+  "/api/auth/login",
+  "/api/auth/email-login",
+  "/api/auth/signup",
+  "/api/org/invitations",
+  "/api/approve",
+  "/api/delivered",
+  "/api/auth/forgot-password",
+  "/api/auth/reset-password",
+  "/api/auth/forgot-password-sms",
+  "/api/auth/reset-password-sms",
+  "/api/auth/delete-account",
+  "/api/auth/test-login",
+  "/api/admin/setup-super-admin",
+  "/api/driver/profile",
+] as const;
 
 /** Same generalLimiter config as registerRoutes (GENERAL_RATE_LIMIT_MAX override). */
 export function createGeneralLimiter(max?: number) {
@@ -42,20 +64,25 @@ export function createAuthLimiter(max?: number) {
 }
 
 /**
- * Mount the /api general limiter and the setup-super-admin auth limiter —
- * the same two mounts registerRoutes applies for this path.
+ * Production mount of /api generalLimiter + every authLimiter path.
+ * registerRoutes calls this; wiring tests must call the same export so a
+ * mount-after-route reorder in production is the same defect the seam proves.
  */
 export function mountAdminSetupRateLimiters(
   app: Express,
   limiters: { general: ReturnType<typeof createGeneralLimiter>; auth: ReturnType<typeof createAuthLimiter> },
 ): void {
   app.use("/api", limiters.general);
-  app.use("/api/admin/setup-super-admin", limiters.auth);
+  for (const path of AUTH_LIMITER_PATHS) {
+    app.use(path, limiters.auth);
+  }
 }
 
 /**
  * Production GET /admin/setup + POST /api/admin/setup-super-admin.
  * Called from registerRoutes; wiring tests must call this same export.
+ * Must be registered AFTER mountAdminSetupRateLimiters or the auth limiter
+ * never sees the request (Express ends at the route handler).
  */
 export function registerAdminSetupHttp(app: Express, deps: AdminSetupHttpDeps): void {
   app.get("/admin/setup", (_req: Request, res: Response) => {
