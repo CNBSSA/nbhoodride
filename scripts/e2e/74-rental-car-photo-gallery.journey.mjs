@@ -129,7 +129,7 @@ export async function run({ base, db, server }) {
   const regHead = await admin.head(regDoc.path);
   check("registration paper is application/pdf on the store", regHead.status === 200 && regHead.type === "application/pdf", `${regHead.status} ${regHead.type}`);
   const listed = await admin.req("PATCH", `/api/admin/rental/cars/${carId}`, {
-    vin: "WO11374GALLERY001",
+    vin: "WH11374GALLERY001",
     photos: marketing.map((m) => m.path),
     registrationDocUrl: regDoc.path,
     insuranceDocUrl: insDoc.path,
@@ -210,7 +210,7 @@ export async function run({ base, db, server }) {
   const brokenId = bareBroken.json?.id;
   check("broken-path fleet car is created hidden (POST never lists)", bareBroken.status === 200 && bareBroken.json?.status === "hidden" && brokenId, JSON.stringify(bareBroken.json?.status));
   const listedBroken = await admin.req("PATCH", `/api/admin/rental/cars/${brokenId}`, {
-    vin: "WO11374BROKEN001", photos: fourPlusGhost, status: "listed",
+    vin: "WH11374BRKEN00011", photos: fourPlusGhost, status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
@@ -226,7 +226,7 @@ export async function run({ base, db, server }) {
   const dupId = bareDup.json?.id;
   check("duplicate-url fleet car is created hidden", bareDup.status === 200 && bareDup.json?.status === "hidden" && dupId, JSON.stringify(bareDup.json?.status));
   const listedDup = await admin.req("PATCH", `/api/admin/rental/cars/${dupId}`, {
-    vin: "WO11374DUPURL001", photos: dupRequest.concat(marketing[2].path, marketing[3].path), status: "listed",
+    vin: "WH11374DUPURL0011", photos: dupRequest.concat(marketing[2].path, marketing[3].path), status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
@@ -251,7 +251,7 @@ export async function run({ base, db, server }) {
   const handoverCarId = bareHandover.json?.id;
   check("handover fleet car POST is hidden", bareHandover.status === 200 && bareHandover.json?.status === "hidden" && handoverCarId, JSON.stringify(bareHandover.json?.status));
   const listedHandover = await admin.req("PATCH", `/api/admin/rental/cars/${handoverCarId}`, {
-    vin: "WO11374HANDOVER1", photos: handMarketingPhotos.map((p) => p.path), status: "listed",
+    vin: "WH11374HANDVER001", photos: handMarketingPhotos.map((p) => p.path), status: "listed",
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     registrationDocUrl: regDoc.path, insuranceDocUrl: insDoc.path, inspectionDocUrl: inspDoc.path, ownershipDocUrl: ownDoc.path,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "PG Ride lot, Bowie, MD" },
@@ -260,13 +260,18 @@ export async function run({ base, db, server }) {
   check("gallery car still free on gallery dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(galleryFrom)}&to=${encodeURIComponent(galleryTo)}`)).json?.some((c) => c.id === carId));
   check("handover car free on handover dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(handoverFrom)}&to=${encodeURIComponent(handoverTo)}`)).json?.some((c) => c.id === handoverCarId));
 
-  const drivingRecord = await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.rider.id}/record`, { result: "cleared" });
-  check("admin driving-record POST clears rider for handover rental", drivingRecord.status === 200, `${drivingRecord.status} ${JSON.stringify(drivingRecord.json?.message ?? drivingRecord.json?.recordStatus)}`);
   const reqBooking = await rider.req("POST", "/api/rent/bookings", {
     carId: handoverCarId, startsAt: handoverFrom, endsAt: handoverTo, licenceNumber: "WO11374-FICT-LIC", licenceImageUrl: licence.path,
   });
   const bookingId = reqBooking.json?.id;
   check("rider requests the handover rental", reqBooking.status === 200 && bookingId, JSON.stringify(reqBooking.json?.message ?? reqBooking.json));
+  // Clear the driving record AFTER the request: the booking sets the renter's
+  // licence (WO11374-FICT-LIC), and a changed licence resets any prior
+  // clearance (server/rental/renters.ts), so the clearance must be recorded for
+  // the licence the booking carries — the real flow, where PG Ride checks the
+  // record once the licence is known, then the admin confirms.
+  const drivingRecord = await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.rider.id}/record`, { result: "cleared" });
+  check("admin driving-record POST clears rider for handover rental", drivingRecord.status === 200, `${drivingRecord.status} ${JSON.stringify(drivingRecord.json?.message ?? drivingRecord.json?.recordStatus)}`);
   const confirmed = await admin.req("POST", `/api/admin/rental/bookings/${bookingId}/confirm`, {});
   check("admin confirms the handover booking", confirmed.status === 200 && confirmed.json?.status === "confirmed", `${confirmed.status} ${JSON.stringify(confirmed.json?.status ?? confirmed.json?.message)}`);
   const collectPaths = collectPhotos.map((p) => p.path);
@@ -326,7 +331,7 @@ export async function run({ base, db, server }) {
   check("owner payout method is saved", ownerPayout.status === 200, `${ownerPayout.status} ${JSON.stringify(ownerPayout.json?.message)}`);
   const ownerCar = await owner.req("POST", "/api/rent/my-cars", {
     make: "TEST", model: "NoPhoto", year: new Date().getUTCFullYear() - 3, color: "Green", seats: 5, licensePlate: "WO11374O",
-    vin: "WO11374OWNER0001", dailyPrice: 55, deposit: 250, milesPerDay: 150, photos: ownerPhotos.map((p) => p.path),
+    vin: "WH11374WNER000011", dailyPrice: 55, deposit: 250, milesPerDay: 150, photos: ownerPhotos.map((p) => p.path),
     registrationDocUrl: ownerRegDoc.path, insuranceDocUrl: ownerInsDoc.path, inspectionDocUrl: ownerInspDoc.path, ownershipDocUrl: ownerOwnDoc.path,
     inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
     pickupLocation: { lat: 38.9073, lng: -76.7781, address: "12 Elm St, Bowie, MD" },
@@ -341,7 +346,7 @@ export async function run({ base, db, server }) {
 
   section("Gallery UI — mobile and desktop widths");
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ executablePath: process.env.PW_CHROMIUM_PATH || undefined, args: ["--no-sandbox"] });
   try {
     const context = await browser.newContext({ hasTouch: true });
     await context.addCookies(cookiesToPlaywright(rider));
@@ -350,6 +355,7 @@ export async function run({ base, db, server }) {
     for (const w of widths) {
       await page.setViewportSize({ width: w, height: 800 });
       await page.goto(`${base}/rent`, { waitUntil: "domcontentloaded" });
+      await page.locator('[data-testid="button-rent-tab-find"]').waitFor({ state: "visible", timeout: 15000 });
       check(`viewport ${w}px: Find a car / My rentals / My cars tabs present`, await page.locator('[data-testid="button-rent-tab-find"]').isVisible()
         && await page.locator('[data-testid="button-rent-tab-mine"]').isVisible()
         && await page.locator('[data-testid="button-rent-tab-cars"]').isVisible());
@@ -385,7 +391,10 @@ export async function run({ base, db, server }) {
       check(`viewport ${w}px: previous button steps back`, (await counterText(page, carId)).includes("Photo 4 of 5"));
       await page.locator(`[data-testid="button-rent-gallery-thumb-${carId}-0"]`).click();
       check(`viewport ${w}px: thumbnail returns to photo 1`, (await counterText(page, carId)).includes("Photo 1 of 5"));
-      await dialog.click();
+      // Keyboard nav fires from the carousel region's capture handler, so focus
+      // a control INSIDE the carousel (the dialog container is an ancestor, so a
+      // keydown while the dialog itself is focused never reaches that handler).
+      await page.locator(`[data-testid="button-rent-gallery-next-${carId}"]`).focus();
       await page.keyboard.press("ArrowRight");
       await page.waitForTimeout(200);
       check(`viewport ${w}px: ArrowRight keyboard moves forward`, (await counterText(page, carId)).includes("Photo 2 of 5"));
@@ -421,11 +430,16 @@ export async function run({ base, db, server }) {
     const brokenListed = (await admin.req("GET", "/api/admin/rental/cars")).json?.find((c) => c.id === brokenId);
     check("broken-path car is still listed in admin", brokenListed?.status === "listed", JSON.stringify(brokenListed?.status));
     await page.locator(`[data-testid="button-rent-car-photos-${brokenId}"]`).click();
+    await dialogOf(page, brokenId).waitFor({ state: "visible", timeout: 15000 });
+    // The ghost (deleted → 404) photo is the 4th of this car's four; slides 1-3
+    // are real. The fallback must be scoped to the broken slide only, so the
+    // first (real) slide shows none and slide 4 shows the not-found fallback.
+    const goodSlideFb = slideFallback(page, brokenId, 1, 4);
     await page.waitForTimeout(800);
-    const brokenSlide = await visibleSlide(page, brokenId);
-    const brokenIdx = brokenSlide?.index ?? 1;
-    const brokenTotal = brokenSlide?.total ?? 4;
-    const brokenFb = slideFallback(page, brokenId, brokenIdx, brokenTotal);
+    check("broken car first (real) slide shows no fallback", !(await goodSlideFb.isVisible()));
+    await page.locator(`[data-testid="button-rent-gallery-thumb-${brokenId}-3"]`).click();
+    const brokenFb = slideFallback(page, brokenId, 4, 4);
+    await brokenFb.waitFor({ state: "visible", timeout: 15000 });
     check("broken photo shows slide-index-scoped fallback", await brokenFb.isVisible());
     const brokenWords = ((await brokenFb.textContent()) ?? "").trim();
     check("broken photo names not-found wording", brokenWords === "This photo could not be found.", brokenWords);
@@ -438,19 +452,23 @@ export async function run({ base, db, server }) {
     await page.locator(`[data-testid="button-rent-gallery-close-${dupId}"]`).click();
 
     await page.locator('[data-testid="button-rent-tab-mine"]').click();
-    check("My rentals tab opens", await page.locator('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]').first().isVisible());
+    const myRentals = page.locator('[data-testid="text-no-rentals"], [data-testid^="card-my-rental-"]').first();
+    await myRentals.waitFor({ state: "visible", timeout: 15000 });
+    check("My rentals tab opens", await myRentals.isVisible());
   } finally {
     await browser.close();
   }
 
-  const ownerBrowser = await chromium.launch();
+  const ownerBrowser = await chromium.launch({ executablePath: process.env.PW_CHROMIUM_PATH || undefined, args: ["--no-sandbox"] });
   try {
     const ownerCtx = await ownerBrowser.newContext();
     await ownerCtx.addCookies(cookiesToPlaywright(owner));
     const ownerPage = await ownerCtx.newPage();
     await ownerPage.goto(`${base}/rent`, { waitUntil: "domcontentloaded" });
     await ownerPage.locator('[data-testid="button-rent-tab-cars"]').click();
-    check("owner My cars shows their car card", await ownerPage.locator(`[data-testid="card-owner-car-${ownerCarId}"]`).isVisible());
+    const ownerCard = ownerPage.locator(`[data-testid="card-owner-car-${ownerCarId}"]`);
+    await ownerCard.waitFor({ state: "visible", timeout: 15000 });
+    check("owner My cars shows their car card", await ownerCard.isVisible());
     check("no-photo surface is visible on owner car", await ownerPage.locator(`[data-testid="rent-car-no-photos-${ownerCarId}"]`).isVisible());
     check("listed TEST gallery car does not use no-photo on owner tab", (await ownerPage.locator(`[data-testid="rent-car-no-photos-${carId}"]`).count()) === 0);
   } finally {
