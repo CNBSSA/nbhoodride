@@ -58,10 +58,10 @@ jobs:
         run: npm run db:push
       - name: Build production bundle
         run: npm run build
+      - name: Install Chromium + WebKit (browser journeys + layout audit)
+        run: npx playwright install --with-deps chromium webkit
       - name: Run journeys
         run: npm run test:journeys
-      - name: Install Chromium + WebKit for the layout audit
-        run: npx playwright install --with-deps chromium webkit
       - name: Mobile layout audit — Chromium (Android)
         run: npm run test:layout
       - name: Mobile layout audit — WebKit (iPhone Safari engine)
