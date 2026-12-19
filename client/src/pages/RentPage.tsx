@@ -7,12 +7,13 @@
 import { useState } from "react";
 import { Link, useLocation } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Car, Loader2 } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { MyCars } from "@/components/rental/MyCars";
+import { RentalCarPhotoGallery } from "@/components/rental/RentalCarPhotoGallery";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
@@ -119,7 +120,7 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
       {cars?.map((car) => (
         <Card key={car.id} data-testid={`card-rent-car-${car.id}`}>
           <CardContent className="p-4 space-y-2">
-            {car.photos?.[0] ? <img src={car.photos[0]} alt={`${car.make} ${car.model}`} className="w-full h-40 object-cover rounded-md" /> : <div className="w-full h-24 rounded-md bg-muted flex items-center justify-center"><Car className="w-8 h-8 text-muted-foreground" /></div>}
+            <RentalCarPhotoGallery carId={car.id} make={car.make} model={car.model} year={car.year} photos={car.photos ?? []} />
             <div className="flex justify-between items-start">
               <div>
                 <p className="font-semibold">{car.year} {car.make} {car.model}</p>
