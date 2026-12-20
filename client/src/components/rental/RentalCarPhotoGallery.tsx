@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
 import { Images } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -51,6 +51,17 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
     api?.scrollTo(index, true);
   }, [open, api, index]);
 
+  // The arrow keys change the photo wherever focus is inside the gallery
+  // (WO #11382). The carousel hears them only while a control inside it has
+  // focus, and it marks those presses as handled; every other press — just
+  // opened, a thumbnail focused, the photo clicked — is handled here, so one
+  // press is always exactly one photo.
+  const onGalleryKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || !api || !rentalGalleryHasNavigation(slides.length)) return;
+    if (event.key === "ArrowRight") { event.preventDefault(); api.scrollNext(); }
+    else if (event.key === "ArrowLeft") { event.preventDefault(); api.scrollPrev(); }
+  }, [api, slides.length]);
+
   if (slides.length === 0) {
     return (
       <div className="w-full h-40 rounded-md bg-muted flex items-center justify-center" data-testid={`rent-car-no-photos-${carId}`}>
@@ -99,6 +110,7 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
           className="max-w-lg w-[calc(100%-2rem)] p-0 gap-0 overflow-hidden"
           data-testid={`dialog-rent-car-photos-${carId}`}
           aria-describedby={undefined}
+          onKeyDown={onGalleryKeyDown}
         >
           <DialogHeader className="p-4 pb-2 space-y-1">
             <DialogTitle className="text-base">{title}</DialogTitle>
