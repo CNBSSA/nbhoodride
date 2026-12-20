@@ -196,6 +196,10 @@ export async function startServer(env = {}) {
       COMMERCIAL_ENABLED: process.env.COMMERCIAL_ENABLED ?? "true",
       // Car rental likewise: off in production, on for the journeys and audits.
       RENTAL_ENABLED: process.env.RENTAL_ENABLED ?? "true",
+      // Every journey shares this server and the same few fixture accounts, so
+      // the suite as a whole uploads far more than one person does in an hour.
+      // The real limit (120) is proved by journey 57 on a server of its own.
+      UPLOAD_RATE_LIMIT_MAX: "5000",
       // Fleet management accounts likewise.
       FLEET_ENABLED: process.env.FLEET_ENABLED ?? "true",
       // Email "configured" but pointed at a closed local port: every send path
