@@ -3,8 +3,9 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "
 /**
  * Work #11346 — fictitious complete-car end-to-end proof (Keith Gate 1 cure 2).
  *
- * Company-fleet rental cars skip safety-inspection as a listing/sweep blocker;
- * private rental cars keep mandatory checked inspection and are not blocked by
+ * A company car an admin has exempted by name (the per-car grant, Chairman
+ * 20 Dec 2026) skips safety-inspection as a listing/sweep blocker; every other
+ * company car needs its inspection date, and the field stays. Private rental cars keep mandatory checked inspection and are not blocked by
  * model-year age alone. Registration and insurance stay hard for both.
  *
  * Uses generated TEST PNG/PDF fixtures only — no real car, person, live data,
@@ -100,7 +101,10 @@ export async function run({ base, db, server }) {
     });
     check("without the grant, a fully papered company car with no inspection date is refused for inspection alone", noGrant.status === 409
       && JSON.stringify(noGrant.json?.problems) === JSON.stringify(["Safety inspection is missing or expired."]), JSON.stringify(noGrant.json?.problems));
-    const withDate = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExpires: inAYear, status: "listed" });
+    // A refused listing writes nothing, so the papers are sent again with the date.
+    const withDate = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
+      vin: "1HGCM82633A004352", photos: fleetPhotos, inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup, status: "listed",
+    });
     check("without the grant, the inspection date in the box lists the car (the field works)", withDate.status === 200 && withDate.json?.status === "listed"
       && withDate.json?.inspectionExempt === false && new Date(withDate.json?.inspectionExpires).getTime() === new Date(inAYear).getTime(), JSON.stringify(withDate.json?.problems ?? withDate.json?.inspectionExpires));
     const dateCleared = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExpires: null });
@@ -458,6 +462,14 @@ export async function run({ base, db, server }) {
     const { rows: [fleetExp] } = await db.query("SELECT status, hidden_reason, inspection_expires FROM rental_cars WHERE id=$1", [fleetId]);
     check("sweep leaves fleet listed when inspection is expired (not a hide reason)", sweepExpired.status === 200 && fleetExp.status === "listed" && !(fleetExp.hidden_reason ?? "").match(/inspection/i), JSON.stringify(fleetExp));
 
+    // The other side of the ruling: a company car WITHOUT the grant is hidden by the sweep the hour its inspection lapses.
+    await db.query("UPDATE rental_cars SET inspection_exempt = FALSE, inspection_expires = NOW() - interval '1 minute', status = 'listed' WHERE id=$1", [fleetId]);
+    const sweepNoGrant = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
+    const { rows: [fleetNoGrant] } = await db.query("SELECT status, hidden_reason FROM rental_cars WHERE id=$1", [fleetId]);
+    check("sweep hides a company car without the grant when its inspection has lapsed", sweepNoGrant.status === 200 && fleetNoGrant.status === "hidden" && /inspection/i.test(fleetNoGrant.hidden_reason ?? ""), JSON.stringify(fleetNoGrant));
+    const regrant = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExempt: true, status: "listed" });
+    check("granting the exemption again re-lists it with the lapsed date left as it was", regrant.status === 200 && regrant.json?.status === "listed" && regrant.json?.inspectionExempt === true, JSON.stringify(regrant.json?.problems ?? regrant.json?.status));
+
     await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute', status = 'listed' WHERE id=$1", [fleetId]);
     const sweep2 = await admin.req("POST", "/api/admin/analytics/rental-sweep", {});
     const { rows: [fleetHid] } = await db.query("SELECT status, hidden_reason FROM rental_cars WHERE id=$1", [fleetId]);
@@ -492,7 +504,8 @@ export async function run({ base, db, server }) {
     const warnAdded = async () => {
       for (let i = 0; i < 25; i++) {
         const added = serverLog(server).slice(logBeforeWarn.length);
-        if (/Rental car document expiring/.test(added)) return added;
+        // The log is written a line at a time: wait for both cars' lines, not the first.
+        if (/WO46F01[^\n]*Document: registration/.test(added) && /WO46P01[^\n]*Document: safety inspection/.test(added)) return added;
         await new Promise((r) => setTimeout(r, 200));
       }
       return serverLog(server).slice(logBeforeWarn.length);
