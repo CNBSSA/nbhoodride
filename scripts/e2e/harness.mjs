@@ -197,8 +197,14 @@ export async function startServer(env = {}) {
       // Car rental likewise: off in production, on for the journeys and audits.
       RENTAL_ENABLED: process.env.RENTAL_ENABLED ?? "true",
       // Every journey shares this server and the same few fixture accounts, so
-      // the suite as a whole uploads far more than one person does in an hour.
-      // The real limit (120) is proved by journey 57 on a server of its own.
+      // the suite as a whole asks far more of one account than a person does:
+      // with journey 59 added, the admin fixture passed the general limit
+      // (2,000 requests in 15 minutes) and journey 74's uploads were refused
+      // with 429 (Journey Tests runs 50626502928 and the next). The
+      // every-button audit already raises this limit for the same reason.
+      GENERAL_RATE_LIMIT_MAX: "1000000",
+      // The same goes for uploads; the real limit (120 an hour) is proved by
+      // journey 57 on a server of its own.
       UPLOAD_RATE_LIMIT_MAX: "5000",
       // Fleet management accounts likewise.
       FLEET_ENABLED: process.env.FLEET_ENABLED ?? "true",

@@ -1646,6 +1646,14 @@ export const rentalCars = pgTable("rental_cars", {
   weeklyDriverRent: decimal("weekly_driver_rent", { precision: 8, scale: 2 }),
   pickupLocation: jsonb("pickup_location").$type<{ lat: number; lng: number; address: string }>(),
   inspectionExpires: timestamp("inspection_expires"),
+  /**
+   * A per-car grant (Chairman, 2026-12-20): an admin exempts this named
+   * company car from the inspection requirement. Only a fleet car can hold
+   * it; every other car needs its inspection date. Who granted it and when.
+   */
+  inspectionExempt: boolean("inspection_exempt").notNull().default(false),
+  inspectionExemptBy: varchar("inspection_exempt_by"),
+  inspectionExemptAt: timestamp("inspection_exempt_at"),
   registrationExpires: timestamp("registration_expires"),
   insuranceExpires: timestamp("insurance_expires"),
   /** The engine cut-off (Festus, 2026-09-27): when the desk recorded it cut off, by whom, and when restored. */

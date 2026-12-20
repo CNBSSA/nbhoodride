@@ -71,8 +71,20 @@ export interface CarForQualification {
   deposit: unknown;
   pickupLocation: { lat?: unknown; lng?: unknown; address?: unknown } | null | undefined;
   inspectionExpires: Date | string | null | undefined;
+  /** The per-car grant: true only when an admin exempted this company car. */
+  inspectionExempt?: boolean | null;
   registrationExpires: Date | string | null | undefined;
   insuranceExpires: Date | string | null | undefined;
+}
+
+/**
+ * Whether this car holds the inspection exemption (Chairman, 2026-12-20): a
+ * deliberate grant on a named company car, never a property of the kind. Only
+ * an explicit fleet car with the grant set to exactly true is exempt; a
+ * private car, an unknown kind or a fleet car without the grant is not.
+ */
+export function inspectionExempted(car: Pick<CarForQualification, "ownerKind" | "inspectionExempt">): boolean {
+  return car.ownerKind === "fleet" && car.inspectionExempt === true;
 }
 
 /** A VIN is 17 characters, letters and digits, never I, O or Q. */
@@ -91,11 +103,12 @@ const expiresAfter = (d: Date | string | null | undefined, now: Date): boolean =
  * A car is listed only while this is empty, and the sweep hides it the day it
  * stops being so.
  *
- * Owner-kind rules (Work #11346, Chairman 12 Dec 2026):
- *   - Only an explicit `ownerKind === "fleet"` skips the safety-inspection
- *     date as a listing/sweep blocker. Registration and insurance stay hard.
- *     No fake inspection date is invented; missing inspection is simply not a
- *     problem for company fleet.
+ * Owner-kind rules (Work #11346, Chairman 12 and 20 Dec 2026):
+ *   - A company car needs its safety-inspection date like every car, unless
+ *     an admin granted that named car the exemption (`inspectionExempted`).
+ *     The exemption is per car, fleet only, and skips the inspection date as
+ *     a listing/sweep blocker and nothing else: registration and insurance
+ *     stay hard. No fake inspection date is invented.
  *   - Only an explicit `ownerKind === "private"` skips the 12-model-year age
  *     limit, and only when the mandatory checked/valid state inspection (and
  *     the other private-owner papers/review) still apply. Age alone must not
@@ -105,7 +118,7 @@ const expiresAfter = (d: Date | string | null | undefined, now: Date): boolean =
  */
 export function qualificationProblems(car: CarForQualification, now: Date = new Date()): string[] {
   const out: string[] = [];
-  const isFleet = car.ownerKind === "fleet";
+  const exempt = inspectionExempted(car);
   const isPrivate = car.ownerKind === "private";
   const year = Number(car.year);
   if (car.year == null || !Number.isInteger(year)) out.push("Model year is missing.");
@@ -123,9 +136,9 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
   if (depositWrong) out.push(depositWrong);
   const p = car.pickupLocation;
   if (!p || !Number.isFinite(Number(p.lat)) || !Number.isFinite(Number(p.lng)) || !String(p.address ?? "").trim()) out.push("Pick-up place is missing.");
-  // Company fleet: the Chairman guarantees roadworthiness; inspection is not a
-  // listing blocker. Private and unknown kinds still require a future expiry.
-  if (!isFleet && !expiresAfter(car.inspectionExpires, now)) out.push("Safety inspection is missing or expired.");
+  // Every car needs a future inspection date, except a company car an admin
+  // exempted by name (the per-car grant).
+  if (!exempt && !expiresAfter(car.inspectionExpires, now)) out.push("Safety inspection is missing or expired.");
   if (!expiresAfter(car.registrationExpires, now)) out.push("Registration is missing or expired.");
   if (!expiresAfter(car.insuranceExpires, now)) out.push("Insurance is missing or expired.");
   if (isPrivate) {
@@ -142,15 +155,15 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
 
 /**
  * The expiry dates that fall on one of the warning days, for the owner's reminder.
- * Company-rental-fleet cars (`ownerKind === "fleet"`) are not warned for safety
- * inspection — it is not a requirement for them. Registration and insurance
- * warnings remain. Callers that omit ownerKind (e.g. external fleet-account
- * cars via fleetCarProblems) keep every document warning unchanged.
+ * A company car holding the per-car inspection exemption is not warned about
+ * its safety inspection; registration and insurance warnings remain. Every
+ * other car, and callers that carry no exemption (external fleet-account cars),
+ * keep every document warning.
  */
-export function expiryWarnings(car: Pick<CarForQualification, "ownerKind" | "inspectionExpires" | "registrationExpires" | "insuranceExpires">, now: Date = new Date()): Array<{ document: string; daysLeft: number }> {
+export function expiryWarnings(car: Pick<CarForQualification, "ownerKind" | "inspectionExempt" | "inspectionExpires" | "registrationExpires" | "insuranceExpires">, now: Date = new Date()): Array<{ document: string; daysLeft: number }> {
   const out: Array<{ document: string; daysLeft: number }> = [];
   const docs: Array<[string, Date | string | null | undefined]> = [];
-  if (car.ownerKind !== "fleet") docs.push(["safety inspection", car.inspectionExpires]);
+  if (!inspectionExempted(car)) docs.push(["safety inspection", car.inspectionExpires]);
   docs.push(["registration", car.registrationExpires], ["insurance", car.insuranceExpires]);
   for (const [document, d] of docs) {
     if (!d) continue;

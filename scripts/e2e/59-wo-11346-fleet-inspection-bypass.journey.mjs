@@ -83,26 +83,57 @@ export async function run({ base, db, server }) {
 
     const gaps = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { status: "listed" });
     const gapText = (gaps.json?.problems ?? []).join(" | ");
-    check("incomplete fleet names hard gaps, not inspection", gaps.status === 409
+    check("incomplete company car without the grant names every gap, inspection included", gaps.status === 409
       && ["VIN", "photos", "Registration", "Insurance", "Pick-up"].every((w) => gapText.includes(w))
-      && !/inspection/i.test(gapText), gapText);
+      && /Safety inspection is missing or expired/.test(gapText), gapText);
+    check("a new company car is not exempt until an admin grants it", bare.json?.inspectionExempt === false, JSON.stringify(bare.json?.inspectionExempt));
 
     const fewPhotos = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
       vin: "1HGCM82633A004352", photos: fleetPhotos.slice(0, 2), registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup, status: "listed",
     });
     check("too few photos still blocks listing", fewPhotos.status === 409 && (fewPhotos.json?.problems ?? []).some((p) => /4 photos/.test(p)), JSON.stringify(fewPhotos.json?.problems));
 
-    const noReg = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
-      vin: "1HGCM82633A004352", photos: fleetPhotos, insuranceExpires: inAYear, pickupLocation: pickup, status: "listed",
-    });
-    check("missing registration still blocks (inspection not required)", noReg.status === 409
-      && (noReg.json?.problems ?? []).some((p) => /Registration/.test(p))
-      && !(noReg.json?.problems ?? []).some((p) => /inspection/i.test(p)), JSON.stringify(noReg.json?.problems));
-
-    const listed = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
+    // Chairman's ruling, 20 Dec 2026: the "Inspection expires" field stays and
+    // is the rule for every car not exempted by name.
+    const noGrant = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
       vin: "1HGCM82633A004352", photos: fleetPhotos, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup, status: "listed",
     });
-    check("otherwise-qualified fleet lists with no inspection date", listed.status === 200 && listed.json?.status === "listed" && listed.json?.inspectionExpires == null, JSON.stringify(listed.json?.problems ?? listed.json?.status));
+    check("without the grant, a fully papered company car with no inspection date is refused for inspection alone", noGrant.status === 409
+      && JSON.stringify(noGrant.json?.problems) === JSON.stringify(["Safety inspection is missing or expired."]), JSON.stringify(noGrant.json?.problems));
+    const withDate = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExpires: inAYear, status: "listed" });
+    check("without the grant, the inspection date in the box lists the car (the field works)", withDate.status === 200 && withDate.json?.status === "listed"
+      && withDate.json?.inspectionExempt === false && new Date(withDate.json?.inspectionExpires).getTime() === new Date(inAYear).getTime(), JSON.stringify(withDate.json?.problems ?? withDate.json?.inspectionExpires));
+    const dateCleared = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExpires: null });
+    check("without the grant, clearing the date hides the listed car naming inspection", dateCleared.status === 200 && dateCleared.json?.status === "hidden"
+      && /inspection/i.test(dateCleared.json?.hiddenReason ?? ""), JSON.stringify({ s: dateCleared.json?.status, r: dateCleared.json?.hiddenReason }));
+    const notABoolean = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExempt: "true", status: "listed" });
+    check("the grant is a plain on or off: a string is refused and nothing lists", notABoolean.status === 400, `${notABoolean.status} ${notABoolean.json?.message}`);
+
+    const granted = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { inspectionExempt: true, status: "listed" });
+    check("the admin grants this named car the exemption and it lists with no inspection date", granted.status === 200 && granted.json?.status === "listed"
+      && granted.json?.inspectionExempt === true && granted.json?.inspectionExpires == null, JSON.stringify(granted.json?.problems ?? granted.json?.message ?? granted.json?.status));
+    const { rows: [grantRow] } = await db.query("SELECT inspection_exempt, inspection_exempt_by, inspection_exempt_at FROM rental_cars WHERE id=$1", [fleetId]);
+    check("the grant records who gave it and when", grantRow.inspection_exempt === true && grantRow.inspection_exempt_by === FIXTURES.admin.id && grantRow.inspection_exempt_at != null, JSON.stringify(grantRow));
+
+    const noReg = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: null, status: "listed" });
+    check("an exempt car with no registration is still refused, for registration and not inspection", noReg.status === 409
+      && (noReg.json?.problems ?? []).some((p) => /Registration/.test(p))
+      && !(noReg.json?.problems ?? []).some((p) => /inspection/i.test(p)), JSON.stringify(noReg.json?.problems));
+    const noIns = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: inAYear, insuranceExpires: null, status: "listed" });
+    check("an exempt car with no insurance is still refused, for insurance and not inspection", noIns.status === 409
+      && JSON.stringify(noIns.json?.problems) === JSON.stringify(["Insurance is missing or expired."]), JSON.stringify(noIns.json?.problems));
+
+    const revoked = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { registrationExpires: inAYear, insuranceExpires: inAYear, inspectionExempt: false });
+    const { rows: [revokeRow] } = await db.query("SELECT status, hidden_reason, inspection_exempt, inspection_exempt_by, inspection_exempt_at FROM rental_cars WHERE id=$1", [fleetId]);
+    check("taking the grant away leaves the car needing its date again, and clears who and when", revoked.status === 200 && revokeRow.status === "hidden"
+      && /inspection/i.test(revokeRow.hidden_reason ?? "") && revokeRow.inspection_exempt === false && revokeRow.inspection_exempt_by == null && revokeRow.inspection_exempt_at == null, JSON.stringify(revokeRow));
+
+    const listed = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, {
+      vin: "1HGCM82633A004352", photos: fleetPhotos, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup, inspectionExempt: true, status: "listed",
+    });
+    check("otherwise-qualified exempt company car lists with no inspection date", listed.status === 200 && listed.json?.status === "listed" && listed.json?.inspectionExpires == null && listed.json?.inspectionExempt === true, JSON.stringify(listed.json?.problems ?? listed.json?.status));
+    const unrelated = await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { color: "Silver" });
+    check("an unrelated edit leaves the grant alone", unrelated.status === 200 && unrelated.json?.inspectionExempt === true && unrelated.json?.status === "listed", JSON.stringify(unrelated.json?.status));
 
     const adminCars = await admin.req("GET", "/api/admin/rental/cars");
     const adminFleet = (adminCars.json ?? []).find((c) => c.id === fleetId);
@@ -492,10 +523,27 @@ export async function run({ base, db, server }) {
     check("owner create forces private (spoof fleet ignored)", ownerSpoofFleet.status === 200 && ownerSpoofFleet.json?.ownerKind === "private", JSON.stringify(ownerSpoofFleet.json?.ownerKind));
     carIds.push(ownerSpoofFleet.json?.id);
 
+    const ownerGrant = await owner.req("PATCH", `/api/rent/my-cars/${privateId}`, { inspectionExempt: true });
+    check("an owner cannot exempt their own car from inspection", ownerGrant.status === 403, `${ownerGrant.status} ${ownerGrant.json?.message}`);
+    const adminGrantPrivate = await admin.req("PATCH", `/api/admin/rental/cars/${privateId}`, { inspectionExempt: true });
+    check("even an admin cannot exempt a private owner's car", adminGrantPrivate.status === 403, `${adminGrantPrivate.status} ${adminGrantPrivate.json?.message}`);
+    const ownerCreateGrant = await owner.req("POST", "/api/rent/my-cars", {
+      make: "Spoof", model: "Grant", year: 2020, color: "Black", licensePlate: "WO46S03", dailyPrice: 40, inspectionExempt: true,
+    });
+    check("an owner cannot list a new car with the exemption set", ownerCreateGrant.status === 403, `${ownerCreateGrant.status} ${ownerCreateGrant.json?.message}`);
+    const { rows: [privGrantRow] } = await db.query("SELECT inspection_exempt FROM rental_cars WHERE id=$1", [privateId]);
+    check("the private car holds no exemption after both refusals", privGrantRow.inspection_exempt === false, JSON.stringify(privGrantRow));
+    const createExempt = await admin.req("POST", "/api/admin/rental/cars", {
+      make: "TESTFleet", model: "Granted", year: 2023, color: "Blue", licensePlate: "WO46G01", dailyPrice: 45, inspectionExempt: true,
+    });
+    carIds.push(createExempt.json?.id);
+    const { rows: [createRow] } = await db.query("SELECT inspection_exempt, inspection_exempt_by FROM rental_cars WHERE id=$1", [createExempt.json?.id]);
+    check("an admin may grant the exemption when adding a company car, recorded with who", createExempt.status === 200 && createRow.inspection_exempt === true && createRow.inspection_exempt_by === FIXTURES.admin.id, JSON.stringify(createRow));
+
     const tooOldYear = new Date().getUTCFullYear() - 13;
     const aged = await admin.req("POST", "/api/admin/rental/cars", {
       make: "Old", model: "Fleet", year: tooOldYear, color: "Grey", licensePlate: "WO46OLD", vin: "2T1BURHE5JC000099",
-      dailyPrice: 40, deposit: 100, photos: fleetPhotos, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup,
+      dailyPrice: 40, deposit: 100, photos: fleetPhotos, inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear, pickupLocation: pickup,
     });
     carIds.push(aged.json?.id);
     const ageList = await admin.req("PATCH", `/api/admin/rental/cars/${aged.json?.id}`, { status: "listed" });

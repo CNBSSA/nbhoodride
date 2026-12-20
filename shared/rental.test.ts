@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
+import { qualificationProblems, inspectionExempted, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
 
 const now = new Date("2026-09-27T12:00:00Z");
 const inAYear = new Date("2027-09-27T00:00:00Z");
@@ -11,6 +11,7 @@ const good = {
   inspectionExpires: inAYear, registrationExpires: inAYear, insuranceExpires: inAYear,
 };
 const goodFleet = { ...good, ownerKind: "fleet" as const };
+const exemptFleet = { ...goodFleet, inspectionExempt: true as const };
 const goodPrivate = {
   ...good, ownerKind: "private" as const, reviewStatus: "approved",
   registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o",
@@ -42,44 +43,83 @@ describe("qualificationProblems", () => {
   });
 });
 
-describe("WO #11346 company-fleet inspection bypass", () => {
-  it("1. otherwise qualified fleet with null inspection: no problems", () => {
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null }, now)).toEqual([]);
+describe("WO #11346 the inspection exemption granted to a named company car", () => {
+  it("1. otherwise qualified exempt fleet with null inspection: no problems", () => {
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null }, now)).toEqual([]);
   });
   it("2. fleet with expired inspection or inspection exactly now: still no inspection problem", () => {
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: new Date("2026-01-01") }, now)).toEqual([]);
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: now }, now)).toEqual([]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: new Date("2026-01-01") }, now)).toEqual([]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: now }, now)).toEqual([]);
   });
   it("3. fleet missing / expired / exact-now registration: blocked each time", () => {
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: null }, now)).toEqual(["Registration is missing or expired."]);
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: new Date("2026-01-01") }, now)).toEqual(["Registration is missing or expired."]);
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: now }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, registrationExpires: null }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, registrationExpires: new Date("2026-01-01") }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, registrationExpires: now }, now)).toEqual(["Registration is missing or expired."]);
   });
   it("4. fleet missing / expired / exact-now insurance: blocked each time", () => {
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: null }, now)).toEqual(["Insurance is missing or expired."]);
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: new Date("2026-01-01") }, now)).toEqual(["Insurance is missing or expired."]);
-    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null, insuranceExpires: now }, now)).toEqual(["Insurance is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, insuranceExpires: null }, now)).toEqual(["Insurance is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, insuranceExpires: new Date("2026-01-01") }, now)).toEqual(["Insurance is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, insuranceExpires: now }, now)).toEqual(["Insurance is missing or expired."]);
   });
   it("5. fleet missing inspection AND missing registration/insurance: blocked only for hard docs", () => {
-    const p = qualificationProblems({ ...goodFleet, inspectionExpires: null, registrationExpires: null, insuranceExpires: null }, now);
+    const p = qualificationProblems({ ...exemptFleet, inspectionExpires: null, registrationExpires: null, insuranceExpires: null }, now);
     expect(p).toEqual(["Registration is missing or expired.", "Insurance is missing or expired."]);
     expect(p.join(" ")).not.toMatch(/inspection/i);
   });
   it("6. fleet with too few photos and missing pick-up: blocked", () => {
-    const p = qualificationProblems({ ...goodFleet, inspectionExpires: null, photos: ["/a"], pickupLocation: null }, now);
+    const p = qualificationProblems({ ...exemptFleet, inspectionExpires: null, photos: ["/a"], pickupLocation: null }, now);
     expect(p.join(" | ")).toMatch(new RegExp(`${MIN_PHOTOS} photos`));
     expect(p.join(" | ")).toMatch(/Pick-up place is missing/);
   });
   it("7. fleet age boundary at a fixed clock: year = now-12 passes; one year older blocked", () => {
     const yPass = now.getUTCFullYear() - MAX_CAR_AGE_YEARS; // 2014 in 2026
     const yFail = yPass - 1; // 2013 in 2026
-    expect(qualificationProblems({ ...goodFleet, year: yPass, inspectionExpires: null }, now)).toEqual([]);
-    expect(qualificationProblems({ ...goodFleet, year: yFail, inspectionExpires: null }, now)).toContain(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
+    expect(qualificationProblems({ ...exemptFleet, year: yPass, inspectionExpires: null }, now)).toEqual([]);
+    expect(qualificationProblems({ ...exemptFleet, year: yFail, inspectionExpires: null }, now)).toContain(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
     // 2014-in-2027 boundary: same 2014 car fails once the clock rolls to 2027
     const jan2027 = new Date("2027-01-01T00:00:00Z");
-    expect(qualificationProblems({ ...goodFleet, year: 2014, inspectionExpires: null, registrationExpires: new Date("2028-01-01"), insuranceExpires: new Date("2028-01-01") }, jan2027))
+    expect(qualificationProblems({ ...exemptFleet, year: 2014, inspectionExpires: null, registrationExpires: new Date("2028-01-01"), insuranceExpires: new Date("2028-01-01") }, jan2027))
       .toContain(`The car is more than ${MAX_CAR_AGE_YEARS} model years old.`);
-    expect(qualificationProblems({ ...goodFleet, year: 2014, inspectionExpires: null }, now)).toEqual([]);
+    expect(qualificationProblems({ ...exemptFleet, year: 2014, inspectionExpires: null }, now)).toEqual([]);
+  });
+});
+
+describe("WO #11346 the exemption is a grant on a car, never a property of the kind (Chairman 2026-12-20)", () => {
+  it("E1. a company car without the grant needs its inspection date: missing, expired and exactly-now all block", () => {
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: null }, now)).toEqual(["Safety inspection is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: new Date("2026-01-01") }, now)).toEqual(["Safety inspection is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExpires: now }, now)).toEqual(["Safety inspection is missing or expired."]);
+    expect(qualificationProblems({ ...goodFleet, inspectionExempt: false, inspectionExpires: null }, now)).toEqual(["Safety inspection is missing or expired."]);
+  });
+  it("E2. a company car without the grant and with its date in the box qualifies", () => {
+    expect(qualificationProblems(goodFleet, now)).toEqual([]);
+  });
+  it("E3. only exactly true grants it: null, undefined and truthy stand-ins do not", () => {
+    for (const v of [null, undefined, "true", 1, "yes", {}]) {
+      expect(qualificationProblems({ ...goodFleet, inspectionExempt: v as any, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+      expect(inspectionExempted({ ownerKind: "fleet", inspectionExempt: v as any })).toBe(false);
+    }
+    expect(inspectionExempted({ ownerKind: "fleet", inspectionExempt: true })).toBe(true);
+  });
+  it("E4. the grant means nothing on a private car or an unknown kind (fail closed)", () => {
+    expect(qualificationProblems({ ...goodPrivate, inspectionExempt: true, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+    for (const kind of [undefined, null, "", "FLEET", "company", "other"]) {
+      expect(qualificationProblems({ ...good, ownerKind: kind as any, inspectionExempt: true, inspectionExpires: null }, now)).toContain("Safety inspection is missing or expired.");
+      expect(inspectionExempted({ ownerKind: kind as any, inspectionExempt: true })).toBe(false);
+    }
+  });
+  it("E5. an exempt car is still blocked by registration and by insurance, and never by inspection", () => {
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, registrationExpires: null }, now)).toEqual(["Registration is missing or expired."]);
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: null, insuranceExpires: null }, now)).toEqual(["Insurance is missing or expired."]);
+  });
+  it("E6. an exempt car that also has a date keeps qualifying; the date is kept, not required", () => {
+    expect(qualificationProblems({ ...exemptFleet, inspectionExpires: inAYear }, now)).toEqual([]);
+  });
+  it("E7. warnings: a non-exempt company car is warned about its inspection, an exempt one is not", () => {
+    const d = (days: number) => new Date(now.getTime() + days * 86400_000);
+    expect(expiryWarnings({ ownerKind: "fleet", inspectionExpires: d(30), registrationExpires: d(12), insuranceExpires: d(12) }, now)).toEqual([{ document: "safety inspection", daysLeft: 30 }]);
+    expect(expiryWarnings({ ownerKind: "fleet", inspectionExempt: true, inspectionExpires: d(30), registrationExpires: d(12), insuranceExpires: d(12) }, now)).toEqual([]);
+    expect(expiryWarnings({ ownerKind: "private", inspectionExempt: true, inspectionExpires: d(30), registrationExpires: d(12), insuranceExpires: d(12) }, now)).toEqual([{ document: "safety inspection", daysLeft: 30 }]);
   });
 });
 
@@ -193,9 +233,9 @@ describe("expiryWarnings", () => {
       { document: "safety inspection", daysLeft: 30 }, { document: "registration", daysLeft: 7 },
     ]);
   });
-  it("22. company rental fleet is not warned for safety inspection; registration/insurance remain", () => {
+  it("22. an exempt company car is not warned for safety inspection; registration/insurance remain", () => {
     const d = (days: number) => new Date(now.getTime() + days * 86400_000);
-    expect(expiryWarnings({ ownerKind: "fleet", inspectionExpires: d(30), registrationExpires: d(7), insuranceExpires: d(30) }, now)).toEqual([
+    expect(expiryWarnings({ ownerKind: "fleet", inspectionExempt: true, inspectionExpires: d(30), registrationExpires: d(7), insuranceExpires: d(30) }, now)).toEqual([
       { document: "registration", daysLeft: 7 }, { document: "insurance", daysLeft: 30 },
     ]);
   });
