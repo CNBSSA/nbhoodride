@@ -371,6 +371,16 @@ export async function run({ base, db, server }) {
       const dialog = dialogOf(page, carId);
       check(`viewport ${w}px: photo dialog opens`, await dialog.isVisible());
       await assertCurrentSlide(page, carId, 1, 5, { mustDecode: true, label: `viewport ${w}px slide 1 (JPEG)` });
+      // WO #11382: the arrow keys work the moment the gallery opens, with no
+      // focus help from the test (Keith found by use that they did nothing).
+      const arrow = async (key, want, label) => {
+        await page.keyboard.press(key);
+        await page.waitForTimeout(250);
+        const got = await counterText(page, carId);
+        check(`viewport ${w}px: ${label}`, got.includes(want), got);
+      };
+      await arrow("ArrowRight", "Photo 2 of 5", "ArrowRight straight after opening moves to photo 2");
+      await arrow("ArrowLeft", "Photo 1 of 5", "ArrowLeft straight after opening moves back to photo 1");
       for (let step = 1; step < 4; step++) {
         await page.locator(`[data-testid="button-rent-gallery-next-${carId}"]`).click();
         await page.waitForTimeout(200);
@@ -391,16 +401,17 @@ export async function run({ base, db, server }) {
       check(`viewport ${w}px: previous button steps back`, (await counterText(page, carId)).includes("Photo 4 of 5"));
       await page.locator(`[data-testid="button-rent-gallery-thumb-${carId}-0"]`).click();
       check(`viewport ${w}px: thumbnail returns to photo 1`, (await counterText(page, carId)).includes("Photo 1 of 5"));
-      // Keyboard nav fires from the carousel region's capture handler, so focus
-      // a control INSIDE the carousel (the dialog container is an ancestor, so a
-      // keydown while the dialog itself is focused never reaches that handler).
+      // Focus is on a thumbnail here, outside the carousel region.
+      await arrow("ArrowRight", "Photo 2 of 5", "ArrowRight with a thumbnail focused moves forward");
+      await arrow("ArrowLeft", "Photo 1 of 5", "ArrowLeft with a thumbnail focused moves back");
+      // After clicking the photo itself.
+      await slideImg(page, carId, 1, 5).click();
+      await arrow("ArrowRight", "Photo 2 of 5", "ArrowRight after clicking the photo moves forward");
+      await arrow("ArrowLeft", "Photo 1 of 5", "ArrowLeft after clicking the photo moves back");
+      // With a control inside the carousel focused, one press is one photo, never two.
       await page.locator(`[data-testid="button-rent-gallery-next-${carId}"]`).focus();
-      await page.keyboard.press("ArrowRight");
-      await page.waitForTimeout(200);
-      check(`viewport ${w}px: ArrowRight keyboard moves forward`, (await counterText(page, carId)).includes("Photo 2 of 5"));
-      await page.keyboard.press("ArrowLeft");
-      await page.waitForTimeout(200);
-      check(`viewport ${w}px: ArrowLeft keyboard moves back`, (await counterText(page, carId)).includes("Photo 1 of 5"));
+      await arrow("ArrowRight", "Photo 2 of 5", "ArrowRight with the Next button focused moves exactly one photo");
+      await arrow("ArrowLeft", "Photo 1 of 5", "ArrowLeft with the Next button focused moves exactly one photo back");
       const box = await dialog.boundingBox();
       if (box) {
         const y = box.y + box.height / 2;
