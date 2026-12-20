@@ -13,6 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
@@ -21,7 +22,7 @@ import { money, MIN_PHOTOS } from "@shared/rental";
 interface AdminCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string; licensePlate: string; vin: string | null;
   photos: string[]; dailyPrice: string; deposit: string; milesPerDay: number; extraMileFee: string; lateHourFee: string;
-  pickupLocation: { lat: number; lng: number; address: string } | null; inspectionExpires: string | null; registrationExpires: string | null; insuranceExpires: string | null;
+  pickupLocation: { lat: number; lng: number; address: string } | null; inspectionExpires: string | null; inspectionExempt?: boolean; registrationExpires: string | null; insuranceExpires: string | null;
   status: "listed" | "hidden"; hiddenReason: string | null; problems: string[]; weeklyDriverRent: string | null;
   ownerKind: string; reviewStatus: string; reviewNote: string | null;
   engineCutOffAt: string | null; engineRestoredAt: string | null;
@@ -190,7 +191,7 @@ function FleetCars() {
             )}
             {car.ownerKind === "private" && car.reviewStatus === "pending" && <OwnerCarReview carId={car.id} />}
             <EngineControl car={car} />
-            <p className="text-xs text-muted-foreground">{money(car.dailyPrice)}/day · deposit {money(car.deposit)} · {car.weeklyDriverRent ? `drivers ${money(car.weeklyDriverRent)}/week` : "not offered to drivers"} · {car.photos.length} photos · inspection {day(car.inspectionExpires) || "—"} · registration {day(car.registrationExpires) || "—"} · insurance {day(car.insuranceExpires) || "—"}</p>
+            <p className="text-xs text-muted-foreground">{money(car.dailyPrice)}/day · deposit {money(car.deposit)} · {car.weeklyDriverRent ? `drivers ${money(car.weeklyDriverRent)}/week` : "not offered to drivers"} · {car.photos.length} photos · inspection {car.ownerKind === "fleet" && car.inspectionExempt ? "exempt" : day(car.inspectionExpires) || "—"} · registration {day(car.registrationExpires) || "—"} · insurance {day(car.insuranceExpires) || "—"}</p>
             {car.problems.length > 0 && <ul className="text-xs text-destructive list-disc pl-4">{car.problems.map((p) => <li key={p}>{p}</li>)}</ul>}
             {car.status === "hidden" && car.hiddenReason && car.problems.length === 0 && <p className="text-xs text-muted-foreground">{car.hiddenReason}</p>}
             <div className="flex flex-wrap gap-2 pt-1">
@@ -228,6 +229,9 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
   const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(() => car?.pickupLocation ?? null);
   // True only once a place is chosen from the suggestions this session.
   const [pickupPicked, setPickupPicked] = useState(false);
+  // The inspection exemption (Chairman, 2026-12-20): a grant on this named
+  // company car. Off for a new car; the date field stays for every car.
+  const [inspectionExempt, setInspectionExempt] = useState<boolean>(() => car?.inspectionExempt === true);
   const pickupForSave = (): { lat: number; lng: number; address: string } | null => {
     if (pickup) return pickup;
     if (car?.pickupLocation && address.trim() === car.pickupLocation.address) return car.pickupLocation;
@@ -241,6 +245,8 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
       // unrelated edit never wipes the saved coordinates and unlists the car
       // (Gate-2 cure, WO #11151/#11154).
       const body: Record<string, any> = { ...f, year: Number(f.year), seats: Number(f.seats), milesPerDay: Number(f.milesPerDay), photos };
+      // Sent only when it differs from what is saved, so an unrelated edit never touches the grant.
+      if (inspectionExempt !== (car?.inspectionExempt === true)) body.inspectionExempt = inspectionExempt;
       if (!isEdit) body.pickupLocation = pickupForSave();
       else if (pickupPicked && pickup) body.pickupLocation = pickup;
       const res = await apiRequest(isEdit ? "PATCH" : "POST", isEdit ? `/api/admin/rental/cars/${car!.id}` : "/api/admin/rental/cars", body);
@@ -272,6 +278,14 @@ function CarForm({ onDone, car }: { onDone: () => void; car?: AdminCar }) {
         {field("lateHourFee", "Per late hour ($)", "number")}{field("weeklyDriverRent", "Weekly rent for a driver ($, blank = not offered)", "number")}
         {field("inspectionExpires", "Inspection expires", "date")}{field("registrationExpires", "Registration expires", "date")}{field("insuranceExpires", "Insurance expires", "date")}
       </div>
+      <label className="flex items-start gap-2 text-xs text-muted-foreground">
+        <Switch checked={inspectionExempt} onCheckedChange={setInspectionExempt} aria-label="Exempt this car from the inspection requirement" data-testid={isEdit ? `switch-edit-fleet-inspection-exempt-${car!.id}` : "switch-fleet-inspection-exempt"} />
+        <span data-testid={isEdit ? `text-edit-fleet-inspection-exempt-${car!.id}` : "text-fleet-inspection-exempt"}>
+          {inspectionExempt
+            ? "This car is exempt from the inspection requirement. It lists without an inspection date; registration and insurance are still required."
+            : "Exempt this car from the inspection requirement. Leave off and the car needs its inspection date to list."}
+        </span>
+      </label>
       <AddressAutocomplete value={address} onChange={(v) => { setAddress(v); setPickup(null); setPickupPicked(false); }} onSelect={(s) => { setAddress(s.label); setPickup({ lat: s.lat, lng: s.lng, address: s.label }); setPickupPicked(true); }} placeholder="Pick-up place" data-testid={isEdit ? `input-edit-fleet-pickup-${car!.id}` : "input-fleet-pickup"} />
       {photos.length > 0 && (
         <ul className="text-xs space-y-1" data-testid={isEdit ? `list-edit-fleet-photos-${car!.id}` : undefined}>
