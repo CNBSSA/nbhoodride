@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { Handover, PhotoPicker, pathOf, uploadTarget } from "@/components/admin/RentalPanel";
+import { RentalCarPhotoGallery } from "@/components/rental/RentalCarPhotoGallery";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
@@ -70,6 +71,7 @@ export function MyCars() {
       {data?.cars.map((c) => (
         <Card key={c.id} data-testid={`card-owner-car-${c.id}`}>
           <CardContent className="p-4 space-y-1">
+            <RentalCarPhotoGallery carId={c.id} make={c.make} model={c.model} year={c.year} photos={c.photos ?? []} />
             <div className="flex justify-between"><p className="font-semibold">{c.year} {c.make} {c.model} · {c.licensePlate}</p><Badge variant={c.status === "listed" ? "default" : "secondary"}>{c.status}</Badge></div>
             <p className="text-xs text-muted-foreground">{money(c.dailyPrice)}/day · deposit {money(c.deposit)} · papers {c.reviewStatus === "approved" ? "checked" : c.reviewStatus === "rejected" ? "sent back" : "waiting for PG Ride"}</p>
             {c.reviewNote && <p className="text-xs">PG Ride: {c.reviewNote}</p>}
