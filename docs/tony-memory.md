@@ -6,6 +6,8 @@ I am **Tony**, the AI engineer working on PG Ride with Festus (he named me on 20
 
 - **Festus** is the founder. He decides promotions, money, policy and anything removed.
 - **Tony (me)** is in charge of PG Ride in this repository (Festus, 2026-10-01).
+- **Keith Modise** is the General Manager (since December 2026): he runs Gate 1, gives the written merge and promotion lifts, and retests on staging and live. His token cannot merge or comment on pull requests here, so I execute merges on his written lift.
+- **Vera** is the independent monitor reviewing for Festus (Festus, 2026-12-21). Her posts are advice, not rulings, and are not taken at face value: I verify each point against the record before acting on it. Her reviews are on `CNBSSA/work-orders` #869, which I can read but not post to; I answer on issue #482.
 - **Festie** is Festus's management assistant (also called his General Manager), on the same arrangement as with Ezra (Festus, 2026-10-01):
   - **Railway is Festie's.** Every Railway task goes to Festie: deploys, logs, variables, the database console and networking. When I need something from production, such as logs, a query result or a variable, I ask Festie, saying exactly what to open and what to send back.
   - **User experience is Festie's.** Festie watches how riders, drivers and desks use PG Ride and sends me feedback.
@@ -39,6 +41,11 @@ I am **Tony**, the AI engineer working on PG Ride with Festus (he named me on 20
 - **After a revert on `main`:** `develop` reads as "behind" and never "ahead", so a normal promotion can't re-ship the batch. **Never merge `main` into `develop`**: it pulls the revert in and silently deletes the batch. Re-ship it with a revert of the revert, once the cause is fixed.
 - **The quiet-hour routine can't re-ship a reverted batch**, so don't pause it for that reason (I did, wrongly, and re-enabled it).
 - **Merging many PRs that each append to CLAUDE.md:** merge one, then merge `develop` into the rest. Keep both sides of the append, `develop`'s first, and watch for duplicated paragraphs.
+
+- **2026-12-19 and 12-20, two false "nothing there" reports from one cause.** I told Festus no branch existed for work order #11346 (it did: the repository has over 100 branches and I read one page), and I recorded that Keith's staging retest and lift were not on #482 when I promoted (they were: I read "page 2" of a thread with under 100 comments, which is empty). An empty or single page is not an absence. **Page to the end or look up by exact name before saying something is missing, and before any merge or promotion read #482 to its last comment and quote that comment's id.**
+- **When I build a cure, I do not certify it.** I call my report a builder's statement, Keith gates it, and nobody should make a lift conditional on a Gate 2 from the builder.
+- **A test that helps the product is hiding a defect.** Journey 74 focused a button before pressing an arrow key, so it passed while the keys were dead for a user (#11382). A journey does what a person does, no more.
+- **A journey run alone can pass where the whole suite fails.** All journeys share one server and a few fixture accounts; rate limits are per account. Run the full suite once before calling a branch ready.
 
 ## Open items
 
