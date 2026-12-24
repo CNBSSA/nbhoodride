@@ -17,6 +17,22 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
+// zod 4 (WO #11422) rewrote the library's default refusal words: a missing
+// field read "Required" and now reads "Invalid input: expected string,
+// received undefined". Several routes hand the first refusal straight to the
+// person, so the old words are kept for the two commonest cases, a missing
+// field and a value of the wrong kind. A schema's own message still wins;
+// every other refusal uses zod's wording.
+const kindOf = (v: unknown): string =>
+  v === undefined ? "undefined" : v === null ? "null" : Array.isArray(v) ? "array"
+    : typeof v === "number" && Number.isNaN(v) ? "nan" : v instanceof Date ? "date" : typeof v;
+z.config({
+  customError: (issue) => {
+    if (issue.code !== "invalid_type") return undefined;
+    return issue.input === undefined ? "Required" : `Expected ${issue.expected}, received ${kindOf(issue.input)}`;
+  },
+});
+
 // All Maryland counties + Baltimore City (used for driver county preference)
 export const MD_COUNTIES = [
   "Allegany County",
