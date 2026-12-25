@@ -12,7 +12,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import { rentalBookings, rentalCars, rentalOwnerProfiles, rentalRenters, users, walletTransactions, type RentalBooking } from "@shared/schema";
-import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerSplit, qualificationProblems } from "@shared/rental";
+import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerCarQualificationBlockersForApprove, ownerSplit, qualificationProblems } from "@shared/rental";
 import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
 import { riderBookingBlock } from "../rideWorkflowService";
@@ -116,12 +116,23 @@ export async function reviewOwnerCar(carId: string, body: any) {
   if (!decision) throw new RentalError("Approve or send back.");
   const note = clean(body?.note, 300);
   if (decision === "rejected" && !note) throw new RentalError("Say what is wrong so the owner can fix it.");
+  const now = new Date();
+  const [existing] = await db.select().from(rentalCars).where(and(eq(rentalCars.id, carId), eq(rentalCars.ownerKind, "private")));
+  if (!existing) throw new RentalError("Private car not found.", 404);
+  if (decision === "approved") {
+    const blockers = ownerCarQualificationBlockersForApprove(existing, now);
+    if (blockers.length) throw new RentalError("This car cannot be listed yet.", 409, blockers);
+  }
   const [car] = await db.update(rentalCars).set({
-    reviewStatus: decision, reviewNote: note || null, updatedAt: new Date(),
-    ...(decision === "rejected" ? { status: "hidden", hiddenReason: `Sent back by PG Ride: ${note}` } : {}),
-  }).where(and(eq(rentalCars.id, carId), eq(rentalCars.ownerKind, "private"))).returning();
-  if (!car) throw new RentalError("Private car not found.", 404);
-  return car;
+    reviewStatus: decision, reviewNote: note || null, updatedAt: now,
+    ...(decision === "rejected"
+      ? { status: "hidden", hiddenReason: `Sent back by PG Ride: ${note}` }
+      : { hiddenReason: null }),
+  }).where(eq(rentalCars.id, carId)).returning();
+  const problems = qualificationProblems(car, now);
+  const payout = car.ownerUserId ? await getOwnerPayout(car.ownerUserId) : null;
+  const ownerCanListNow = car.reviewStatus === "approved" && problems.length === 0 && !!payout;
+  return { ...car, problems, ownerCanListNow };
 }
 
 /**
