@@ -113,9 +113,12 @@ export async function run({ base, db, server }) {
     const declined = await admin.req("POST", `/api/admin/rental/bookings/${clash.json?.id}/decline`, { reason: "Car taken" });
     check("the other request is declined, and nothing was charged", declined.status === 200 && declined.json?.status === "declined" && declined.json?.paymentStatus === "none", JSON.stringify(declined.json?.message ?? declined.json?.status));
     const gone = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
-    check("a confirmed car is no longer offered for those days", !(gone.json ?? []).some((c) => c.id === carId));
+    const bookedRow = (gone.json ?? []).find((c) => c.id === carId);
+    check("a confirmed car stays listed for those days, tagged booked for the window", gone.status === 200 && bookedRow?.bookedForWindow === true, JSON.stringify(bookedRow));
+    check("the booked period is named without booking ids", bookedRow && bookedRow.bookedPeriods?.length && !("id" in (bookedRow.bookedPeriods[0] ?? {})));
     const later = await rider.req("GET", `/api/rent/cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(21))}`);
-    check("but is for other days", (later.json ?? []).some((c) => c.id === carId));
+    const laterRow = (later.json ?? []).find((c) => c.id === carId);
+    check("and is available for other days", laterRow && laterRow.bookedForWindow !== true, JSON.stringify(laterRow));
 
     section("Each renter sees only their own");
     const mine = await rider.req("GET", "/api/rent/bookings");
