@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  VEHICLE_TYPE_DESCRIPTIONS, VEHICLE_TYPE_LABELS, VEHICLE_TYPES, describeVehicleFare, vehicleFareRuleSentence,
+  VEHICLE_TYPE_DESCRIPTIONS, VEHICLE_TYPE_LABELS, VEHICLE_TYPES, describeVehicleFare,
   type VehicleType, type VehicleRateOptions,
 } from "@shared/vehicleTypes";
+import { vehiclePickerFareRuleLine } from "@shared/rateCardConsumer";
 import { Car, Users, Accessibility } from "lucide-react";
 
 interface VehicleTypePickerProps {
@@ -64,7 +65,7 @@ export function VehicleTypePicker({ value, onChange, disabled }: VehicleTypePick
         })}
       </div>
       <p className="text-[11px] text-muted-foreground leading-snug" data-testid="text-vehicle-fare-rule">
-        {rates?.vehicleRule ?? vehicleFareRuleSentence(rates ?? {})}
+        {vehiclePickerFareRuleLine(rates)}
       </p>
     </div>
   );

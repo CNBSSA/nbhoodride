@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveCompletedFare, welcomeCreditFor } from "./farePolicy";
+import { resolveCompletedFare, welcomeCreditFor, welcomePromoRateCardPhrase, WELCOME_CREDIT } from "./farePolicy";
 
 describe("resolveCompletedFare", () => {
   it("charges the quoted fare on a normal completion even when the GPS track is short", () => {
@@ -47,5 +47,11 @@ describe("welcomeCreditFor", () => {
   });
   it("is not stacked on a weekly-plan ride (one promotion per ride)", () => {
     expect(welcomeCreditFor(20.89, 4, { planRide: true })).toBe(0);
+  });
+});
+
+describe("welcomePromoRateCardPhrase", () => {
+  it("matches the WELCOME_CREDIT ceiling", () => {
+    expect(welcomePromoRateCardPhrase()).toBe(`Welcome promotions (up to $${WELCOME_CREDIT} off)`);
   });
 });
