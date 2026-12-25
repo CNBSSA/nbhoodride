@@ -98,6 +98,29 @@ const expiresAfter = (d: Date | string | null | undefined, now: Date): boolean =
   return Number.isFinite(t) && t > now.getTime();
 };
 
+export type PrivateOwnerSendToCheckInput = Pick<
+  CarForQualification,
+  "photos" | "registrationDocUrl" | "insuranceDocUrl" | "inspectionDocUrl" | "ownershipDocUrl"
+>;
+
+/**
+ * Photos and papers a private owner must attach before Send to PG Ride to check.
+ * Not the full listing qualification set (VIN, dates, review status, pick-up, etc.).
+ */
+export function privateOwnerSendToCheckProblems(input: PrivateOwnerSendToCheckInput): string[] {
+  const out: string[] = [];
+  const photos = Array.isArray(input.photos)
+    ? Array.from(new Set(input.photos.filter((p): p is string => typeof p === "string" && Boolean(String(p).trim()))))
+    : [];
+  if (photos.length < MIN_PHOTOS) out.push(`At least ${MIN_PHOTOS} photos of the car are needed (${photos.length} on file).`);
+  const docs: Array<[string, unknown]> = [
+    ["registration card", input.registrationDocUrl], ["insurance card", input.insuranceDocUrl],
+    ["inspection certificate", input.inspectionDocUrl], ["proof of ownership or the owner's permission", input.ownershipDocUrl],
+  ];
+  for (const [name, url] of docs) if (!url) out.push(`A photo of the ${name} is missing.`);
+  return out;
+}
+
 /**
  * Why a car may not be listed, in words an admin can act on. Empty = qualified.
  * A car is listed only while this is empty, and the sweep hides it the day it
@@ -128,8 +151,10 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
   else if (seats > MAX_SEATS) out.push(`The car seats more than ${MAX_SEATS} including the driver.`);
   if (!String(car.licensePlate ?? "").trim()) out.push("Licence plate is missing.");
   if (!isPlausibleVin(car.vin)) out.push("VIN is missing or not 17 valid characters.");
-  const photos = Array.isArray(car.photos) ? car.photos.filter((p) => typeof p === "string" && p) : [];
-  if (photos.length < MIN_PHOTOS) out.push(`At least ${MIN_PHOTOS} photos of the car are needed (${photos.length} on file).`);
+  if (car.ownerKind !== "private") {
+    const photos = Array.isArray(car.photos) ? car.photos.filter((p) => typeof p === "string" && p) : [];
+    if (photos.length < MIN_PHOTOS) out.push(`At least ${MIN_PHOTOS} photos of the car are needed (${photos.length} on file).`);
+  }
   const daily = num(car.dailyPrice);
   if (!(daily > 0)) out.push("Daily price is missing.");
   const depositWrong = depositProblem(car.deposit);
@@ -142,11 +167,7 @@ export function qualificationProblems(car: CarForQualification, now: Date = new 
   if (!expiresAfter(car.registrationExpires, now)) out.push("Registration is missing or expired.");
   if (!expiresAfter(car.insuranceExpires, now)) out.push("Insurance is missing or expired.");
   if (isPrivate) {
-    const docs: Array<[string, unknown]> = [
-      ["registration card", car.registrationDocUrl], ["insurance card", car.insuranceDocUrl],
-      ["inspection certificate", car.inspectionDocUrl], ["proof of ownership or the owner's permission", car.ownershipDocUrl],
-    ];
-    for (const [name, url] of docs) if (!url) out.push(`A photo of the ${name} is missing.`);
+    out.push(...privateOwnerSendToCheckProblems(car));
     if (car.reviewStatus === "rejected") out.push("PG Ride could not accept the papers; see the note, fix them and send again.");
     else if (car.reviewStatus !== "approved") out.push("PG Ride has not checked the papers yet.");
   }

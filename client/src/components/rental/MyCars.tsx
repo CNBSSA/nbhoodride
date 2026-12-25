@@ -19,7 +19,7 @@ import { RentalCarPhotoGallery } from "@/components/rental/RentalCarPhotoGallery
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
-import { MIN_PHOTOS, OWNER_PAYOUT_METHODS, RENTAL_STATUS_WORDS, money, type RentalBookingStatus } from "@shared/rental";
+import { MIN_PHOTOS, OWNER_PAYOUT_METHODS, RENTAL_STATUS_WORDS, money, privateOwnerSendToCheckProblems, type RentalBookingStatus } from "@shared/rental";
 
 interface OwnerCar {
   id: string; make: string; model: string; year: number; licensePlate: string; status: string; reviewStatus: string; reviewNote: string | null;
@@ -134,11 +134,24 @@ function PayoutForm({ current, onSaved }: { current: { payoutMethod: string; pay
   );
 }
 
-function OwnerCarForm({ onDone }: { onDone: () => void }) {
+const defaultOwnerCarFields = {
+  make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "",
+  dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15",
+  inspectionExpires: "", registrationExpires: "", insuranceExpires: "",
+};
+
+/** Optional initial slice for vitest render of OwnerCarForm (WO #11156); app routes never pass this. */
+export type OwnerCarFormTestState = {
+  fields?: Partial<typeof defaultOwnerCarFields>;
+  docs?: Partial<{ registrationDocUrl: string; insuranceDocUrl: string; inspectionDocUrl: string; ownershipDocUrl: string }>;
+  photos?: string[];
+};
+
+export function OwnerCarForm({ onDone, testState }: { onDone: () => void; testState?: OwnerCarFormTestState }) {
   const { toast } = useToast();
-  const [f, setF] = useState({ make: "", model: "", year: "", color: "", seats: "5", vehicleType: "standard", licensePlate: "", vin: "", dailyPrice: "", deposit: "", milesPerDay: "150", extraMileFee: "0.40", lateHourFee: "15", inspectionExpires: "", registrationExpires: "", insuranceExpires: "" });
-  const [docs, setDocs] = useState({ registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "" });
-  const [photos, setPhotos] = useState<string[]>([]);
+  const [f, setF] = useState({ ...defaultOwnerCarFields, ...testState?.fields });
+  const [docs, setDocs] = useState({ registrationDocUrl: "", insuranceDocUrl: "", inspectionDocUrl: "", ownershipDocUrl: "", ...testState?.docs });
+  const [photos, setPhotos] = useState<string[]>(testState?.photos ?? []);
   const [address, setAddress] = useState("");
   const [pickup, setPickup] = useState<{ lat: number; lng: number; address: string } | null>(null);
   const save = useMutation({
@@ -149,6 +162,8 @@ function OwnerCarForm({ onDone }: { onDone: () => void }) {
   const field = (k: keyof typeof f, label: string, type = "text") => (
     <label className="text-xs text-muted-foreground">{label}<Input type={type} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} data-testid={`input-owner-${k}`} /></label>
   );
+  const sendProblems = privateOwnerSendToCheckProblems({ photos, ...docs });
+  const coreFilled = Boolean(f.make && f.model && f.year && f.color && f.licensePlate && f.dailyPrice);
   return (
     <Card data-testid="form-owner-car"><CardContent className="p-4 space-y-2">
       <div className="grid grid-cols-2 gap-2">
@@ -173,7 +188,12 @@ function OwnerCarForm({ onDone }: { onDone: () => void }) {
         <DocUpload onChange={(v) => setDocs({ ...docs, inspectionDocUrl: v })}><span data-testid="button-owner-doc-inspection">{docs.inspectionDocUrl ? "inspection certificate ✓" : "Add inspection certificate"}</span></DocUpload>
         <DocUpload onChange={(v) => setDocs({ ...docs, ownershipDocUrl: v })}><span data-testid="button-owner-doc-ownership">{docs.ownershipDocUrl ? "proof of ownership ✓" : "Add proof of ownership"}</span></DocUpload>
       </div>
-      <Button className="w-full" disabled={save.isPending || !f.make || !f.model || !f.year || !f.color || !f.licensePlate || !f.dailyPrice} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
+      {sendProblems.length > 0 && (
+        <ul className="text-xs text-destructive list-disc pl-4" data-testid="list-owner-send-problems">
+          {sendProblems.map((p) => <li key={p}>{p}</li>)}
+        </ul>
+      )}
+      <Button className="w-full" disabled={save.isPending || !coreFilled || sendProblems.length > 0} onClick={() => save.mutate()} data-testid="button-owner-save-car">{save.isPending ? "Sending…" : "Send to PG Ride to check"}</Button>
     </CardContent></Card>
   );
 }

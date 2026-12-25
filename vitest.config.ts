@@ -15,6 +15,8 @@ import path from "path";
 // Client-side tests that need no DOM are named *.node.test.ts and run here;
 // tests that touch window/sessionStorage (client/src/lib/pwaInstall.test.ts)
 // wait for a jsdom environment.
+//
+// OwnerCarForm render (WO #11156) bundles MyCars.tsx through esbuild inside the test file.
 export default defineConfig({
   test: {
     environment: "node",
