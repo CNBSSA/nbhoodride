@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, inspectionExempted, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
+import {
+  qualificationProblems, inspectionExempted, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS,
+  ownerCarQualificationBlockersForApprove, ownerCarReviewApproveWords, OWNER_CAR_PENDING_REVIEW_PROBLEM,
+} from "./rental";
 
 const now = new Date("2026-09-27T12:00:00Z");
 const inAYear = new Date("2027-09-27T00:00:00Z");
@@ -288,6 +291,91 @@ describe("fleetDriverMayDrive", () => {
 
 
 import { ownerSplit, RENTAL_PLATFORM_SHARE } from "./rental";
+
+const privatePapers = {
+  registrationDocUrl: "/reg", insuranceDocUrl: "/ins", inspectionDocUrl: "/insp", ownershipDocUrl: "/own",
+};
+const privateComplete = { ...good, ownerKind: "private" as const, reviewStatus: "approved" as const, ...privatePapers };
+
+describe("qualificationProblems private owner table (WO #11158)", () => {
+  const paperLines = {
+    registrationDocUrl: "A photo of the registration card is missing.",
+    insuranceDocUrl: "A photo of the insurance card is missing.",
+    inspectionDocUrl: "A photo of the inspection certificate is missing.",
+    ownershipDocUrl: "A photo of the proof of ownership or the owner's permission is missing.",
+  } as const;
+  for (const [field, line] of Object.entries(paperLines)) {
+    it(`names exactly one missing paper line for ${field}`, () => {
+      const probs = qualificationProblems({ ...privateComplete, reviewStatus: "pending", [field]: null }, now);
+      expect(probs).toContain(line);
+      expect(probs.filter((p) => p === line).length).toBe(1);
+    });
+  }
+  for (const [label, key] of [
+    ["Safety inspection", "inspectionExpires"],
+    ["Registration", "registrationExpires"],
+    ["Insurance", "insuranceExpires"],
+  ] as const) {
+    it(`${label} expiry missing is expired`, () => {
+      expect(qualificationProblems({ ...privateComplete, reviewStatus: "pending", [key]: null }, now))
+        .toContain(`${label} is missing or expired.`);
+    });
+    it(`${label} expiry in the past is expired`, () => {
+      expect(qualificationProblems({ ...privateComplete, reviewStatus: "pending", [key]: new Date("2020-01-01") }, now))
+        .toContain(`${label} is missing or expired.`);
+    });
+    it(`${label} expiry at now is expired`, () => {
+      expect(qualificationProblems({ ...privateComplete, reviewStatus: "pending", [key]: now }, now))
+        .toContain(`${label} is missing or expired.`);
+    });
+  }
+  it("pending adds only the pending-review line when otherwise complete", () => {
+    expect(qualificationProblems({ ...privateComplete, reviewStatus: "pending" }, now)).toEqual([OWNER_CAR_PENDING_REVIEW_PROBLEM]);
+  });
+  it("rejected names the send-back line, not the pending-review line", () => {
+    const probs = qualificationProblems({ ...privateComplete, reviewStatus: "rejected" }, now);
+    expect(probs).toContain("PG Ride could not accept the papers; see the note, fix them and send again.");
+    expect(probs).not.toContain(OWNER_CAR_PENDING_REVIEW_PROBLEM);
+  });
+  it("approved complete qualifies", () => {
+    expect(qualificationProblems(privateComplete, now)).toEqual([]);
+  });
+});
+
+describe("ownerCarQualificationBlockersForApprove", () => {
+  it("names all four missing papers with exact lines and never the pending-review line", () => {
+    const blockers = ownerCarQualificationBlockersForApprove(
+      { ...privateComplete, reviewStatus: "pending", registrationDocUrl: null, insuranceDocUrl: null, inspectionDocUrl: null, ownershipDocUrl: null },
+      now,
+    );
+    expect(blockers).not.toContain(OWNER_CAR_PENDING_REVIEW_PROBLEM);
+    expect(blockers).toEqual([
+      "A photo of the registration card is missing.",
+      "A photo of the insurance card is missing.",
+      "A photo of the inspection certificate is missing.",
+      "A photo of the proof of ownership or the owner's permission is missing.",
+    ]);
+  });
+  it("is empty when the car would qualify once approved", () => {
+    expect(ownerCarQualificationBlockersForApprove({ ...privateComplete, reviewStatus: "pending" }, now)).toEqual([]);
+  });
+  it("rejected complete keeps the send-back line as the only approve blocker", () => {
+    expect(ownerCarQualificationBlockersForApprove({ ...privateComplete, reviewStatus: "rejected" }, now)).toEqual([
+      "PG Ride could not accept the papers; see the note, fix them and send again.",
+    ]);
+  });
+  it("approved complete has no approve blockers", () => {
+    expect(ownerCarQualificationBlockersForApprove(privateComplete, now)).toEqual([]);
+  });
+});
+
+describe("ownerCarReviewApproveWords", () => {
+  it("claims listing only when ownerCanListNow", () => {
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: true }).description).toMatch(/can list it now/);
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: false, problems: ["A photo of the registration card is missing."] }).description).not.toMatch(/can list it now/);
+    expect(ownerCarReviewApproveWords({ ownerCanListNow: false, problems: [] }).description).toMatch(/how they want to be paid/);
+  });
+});
 
 describe("private owner cars", () => {
   it("an approved private car with its papers qualifies", () => {
