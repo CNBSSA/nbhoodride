@@ -264,7 +264,9 @@ export async function run({ base, db, server }) {
     check("fleet without inspection can be confirmed", confirmed.status === 200 && confirmed.json?.status === "confirmed", JSON.stringify(confirmed.json?.message ?? confirmed.json?.status));
 
     const gone = await guest.req("GET", `/api/rent/cars?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
-    check("confirmed fleet is not offered for overlapping dates (listAvailable overlap)", !(gone.json ?? []).some((c) => c.id === fleetId));
+    // WO #11159: a booked car stays on the list, tagged booked for those days.
+    const goneRow = (gone.json ?? []).find((c) => c.id === fleetId);
+    check("confirmed fleet stays listed for overlapping dates, tagged booked (listAvailable overlap)", goneRow?.bookedForWindow === true, JSON.stringify(goneRow?.bookedForWindow));
     const later = await guest.req("GET", `/api/rent/cars?from=${encodeURIComponent(inDays(20))}&to=${encodeURIComponent(inDays(21))}`);
     check("same fleet is offered for non-overlapping dates", (later.json ?? []).some((c) => c.id === fleetId));
 

@@ -96,7 +96,10 @@ export async function run({ base, db }) {
     await db.query("UPDATE users SET stripe_customer_id='cus_e2e_11159', stripe_payment_method_id='pm_e2e' WHERE id=$1", [FIXTURES.rider.id]);
     const refuse = await rider.req("POST", "/api/rent/bookings", {
       carId, startsAt: overlapFrom, endsAt: overlapTo, licenceNumber: "M11159001",
-      licenceImageUrl: "/api/objects/db-upload/00000000-0000-4000-8000-0000000000b1",
+      // A real upload of the rider's own: the licence photo is checked before
+      // the overlap, so an invented path was refused for the wrong reason
+      // whenever the rider had no licence on file (the whole suite on one server).
+      licenceImageUrl: await upload(rider),
       dateOfBirth: "1990-01-01", licenceIssuedOn: "2015-01-01", licenceExpiresOn: "2030-01-01",
     });
     check("WO11159-8 overlapping request still refused server-side", refuse.status === 409 && /already booked/i.test(refuse.json?.message ?? ""), `${refuse.status} ${refuse.json?.message}`);

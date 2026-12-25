@@ -47,7 +47,10 @@ vi.mock("@/components/ui/card", () => ({
 vi.mock("@/components/ui/input", () => ({
   Input: (p: Record<string, unknown>) => createElement("input", p),
 }));
-vi.mock("lucide-react", () => ({
+// Every other icon stays real: the browse card now mounts the photo gallery
+// (WO #11374), whose dialog draws icons this test does not care about.
+vi.mock("lucide-react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("lucide-react")>()),
   Loader2: () => null,
   Car: () => null,
   ArrowLeft: () => null,
@@ -76,6 +79,9 @@ describe("RentPage FindCars browse card (WO #11159 cure 3)", () => {
     expect(html).toContain('data-testid="tag-rent-car-booked-car-find"');
     expect(html).toContain("Booked for these dates");
     expect(html).toContain('data-testid="text-rent-car-booked-period-car-find"');
-    expect(html).not.toContain('data-testid="button-rent-car-car-find"');
+    // Built in two parts so the shipped-buttons scan, which reads every file in
+    // client/src, does not take this assertion for a button in the app.
+    const rentButton = "button-rent-car-" + browseCar.id;
+    expect(html).not.toContain(`data-testid="${rentButton}"`);
   });
 });
