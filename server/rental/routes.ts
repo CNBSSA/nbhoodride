@@ -24,7 +24,7 @@ import {
   assignFleetCar, cancelFleetRequest, chargeDamage, chargeDueWeek, declineFleetRequest, extendFleetCar, handOverFleetCar,
   listAssignments, listFleetCarsForDrivers, myFleetCar, requestFleetCar, runDriverRentSweep, setRentFromEarnings, takeBackFleetCar,
 } from "./drivers";
-import { getRenter, listRentersToCheck, recordDrivingRecord, renterSelfView } from "./renters";
+import { getRenter, listRentersToCheck, recordDrivingRecord, renterSelfPayload } from "./renters";
 import { DRIVER_RENT_SENTENCE, MAX_DRIVER_WEEKS, RENTER_RULES_SENTENCE, RENT_FROM_EARNINGS_SENTENCE } from "@shared/rental";
 import { RENTAL_TERMS_SENTENCE, MAX_RENTAL_DAYS } from "@shared/rental";
 
@@ -74,8 +74,10 @@ export function registerRentalRoutes(app: Express, deps: RentalDeps): void {
   });
 
   // The renter's own facts and where their driving-record check stands.
+  // Work #11376: an approved driver's usable licence image/number may appear
+  // here so the rent form does not force a second upload.
   app.get("/api/rent/me", gate, isAuthenticated, async (req, res) => {
-    try { res.json({ renter: renterSelfView(await getRenter(userIdOf(req))), rules: RENTER_RULES_SENTENCE }); } catch (err) { fail(res, err, "Could not load your details"); }
+    try { res.json({ renter: await renterSelfPayload(userIdOf(req)), rules: RENTER_RULES_SENTENCE }); } catch (err) { fail(res, err, "Could not load your details"); }
   });
 
   app.post("/api/rent/bookings", gate, isAuthenticated, async (req, res) => {
