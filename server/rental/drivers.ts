@@ -28,6 +28,35 @@ import { RentalError, holdingBookings, verifiedPhotoList } from "./cars";
 const clean = (v: unknown, max = 80) => String(v ?? "").trim().slice(0, max);
 const errText = (err: any) => String(err?.message ?? err ?? "unknown error").slice(0, 300);
 
+type HeldStay = { id: string; startsAt: Date; endsAt: Date };
+
+/** handOverFleetCar (drivers.ts:441): cap endsAt at assignment end when a rental blocks the re-anchored weeks. */
+export function handoverEndsAtAfterHoldingCheck(
+  assignmentId: string,
+  bookedEndsAt: Date,
+  reanchored: Date,
+  held: HeldStay[],
+): Date {
+  let endsAt = reanchored;
+  if (reanchored > bookedEndsAt) {
+    if (held.some((h) => h.id !== assignmentId && rentalsOverlap(h, { startsAt: bookedEndsAt, endsAt: reanchored }))) endsAt = bookedEndsAt;
+  }
+  return endsAt;
+}
+
+/** extendFleetCar (drivers.ts:567): true when another hold overlaps the extension window. */
+export function fleetExtensionOverlapsAnotherHold(assignmentId: string, extension: { startsAt: Date; endsAt: Date }, held: HeldStay[]): boolean {
+  return held.some((h) => h.id !== assignmentId && rentalsOverlap(h, extension));
+}
+
+/** handOverFleetCar (drivers.ts:438–440): early hand-over blocked when a hold sits between now and the driver's start. */
+export function earlyHandoverHoldingRefusal(assignmentId: string, now: Date, driverStartsAt: Date, held: HeldStay[]): void {
+  if (now >= driverStartsAt) return;
+  if (held.some((h) => h.id !== assignmentId && rentalsOverlap(h, { startsAt: now, endsAt: driverStartsAt }))) {
+    throw new RentalError("The car is booked before this driver's start. Hand it over at the start.", 409);
+  }
+}
+
 async function load(id: string): Promise<DriverCarAssignment> {
   const [a] = await db.select().from(driverCarAssignments).where(eq(driverCarAssignments.id, id));
   if (!a) throw new RentalError("Not found.", 404);
@@ -416,7 +445,7 @@ export async function handOverFleetCar(id: string, actorId: string, body: any, n
   const reanchored = new Date(now.getTime() + a.weeks * WEEK_MS);
   if (now < a.startsAt) {
     const held = await holdingBookings(a.carId);
-    if (held.some((h) => h.id !== a.id && rentalsOverlap(h, { startsAt: now, endsAt: a.startsAt }))) throw new RentalError("The car is booked before this driver's start. Hand it over at the start.", 409);
+    earlyHandoverHoldingRefusal(a.id, now, a.startsAt, held);
   }
   // The first week is named by the assignment's start, so every attempt at
   // this hand-over is one row and one Stripe key (code review 2026-10-06).
@@ -439,7 +468,7 @@ export async function handOverFleetCar(id: string, actorId: string, body: any, n
     let endsAt = reanchored;
     if (reanchored > a.endsAt) {
       const held = await holdingBookings(a.carId, tx);
-      if (held.some((h) => h.id !== a.id && rentalsOverlap(h, { startsAt: a.endsAt, endsAt: reanchored }))) endsAt = a.endsAt;
+      endsAt = handoverEndsAtAfterHoldingCheck(a.id, a.endsAt, reanchored, held);
     }
     const [vehicle] = await tx.insert(vehicles).values({
       driverProfileId: profile.id, make: car.make, model: car.model, year: car.year, color: car.color,
@@ -565,7 +594,7 @@ export async function extendFleetCar(id: string, weeksRaw: unknown): Promise<Dri
     await tx.select({ id: rentalCars.id }).from(rentalCars).where(eq(rentalCars.id, a.carId)).for("update");
     const next = { startsAt: a.endsAt, endsAt: new Date(a.endsAt.getTime() + add * WEEK_MS) };
     const held = await holdingBookings(a.carId, tx);
-    if (held.some((h) => h.id !== a.id && rentalsOverlap(h, next))) throw new RentalError("The car is booked for some of those days.", 409);
+    if (fleetExtensionOverlapsAnotherHold(a.id, next, held)) throw new RentalError("The car is booked for some of those days.", 409);
     // New weeks, new end: if the car is late again after them, ops are paged again.
     const [u] = await tx.update(driverCarAssignments).set({ weeks: a.weeks + add, endsAt: next.endsAt, overduePagedAt: null, updatedAt: new Date() }).where(eq(driverCarAssignments.id, id)).returning();
     return u;

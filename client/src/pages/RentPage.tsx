@@ -19,12 +19,15 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags, useStripeConfig } from "@/hooks/useStripeConfig";
 import { BRAND } from "@shared/branding";
+import { RentCarBookedNotice } from "@/components/rental/RentCarBookedNotice";
 import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, money, type RentalBookingStatus } from "@shared/rental";
 
 interface PublicCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string;
   photos: string[]; dailyPrice: string; deposit: string; milesPerDay: number; extraMileFee: string; lateHourFee: string;
   pickupAddress: string | null; ownerKind: string;
+  bookedPeriods: { startsAt: string; endsAt: string }[];
+  bookedForWindow?: boolean;
 }
 interface MyRental {
   id: string; status: RentalBookingStatus; startsAt: string; endsAt: string; days: number; rentalTotal: string; deposit: string;
@@ -94,7 +97,7 @@ export default function RentPage() {
   );
 }
 
-function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: string; to: string; setFrom: (v: string) => void; setTo: (v: string) => void; signedIn: boolean; onBooked: () => void }) {
+export function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: string; to: string; setFrom: (v: string) => void; setTo: (v: string) => void; signedIn: boolean; onBooked: () => void }) {
   const fromIso = from ? new Date(from).toISOString() : "";
   const toIso = to ? new Date(to).toISOString() : "";
   const { data: cars, isLoading } = useQuery<PublicCar[]>({
@@ -115,7 +118,7 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
       <p className="text-xs text-muted-foreground" data-testid="text-rent-terms">{RENTAL_TERMS_SENTENCE}</p>
       {isLoading && <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />}
       {!isLoading && (cars?.length ?? 0) === 0 && (
-        <p className="text-sm text-muted-foreground" data-testid="text-rent-no-cars">No cars are free for those dates. Try other days.</p>
+        <p className="text-sm text-muted-foreground" data-testid="text-rent-no-cars">No cars are listed right now. Try other days or check back soon.</p>
       )}
       {cars?.map((car) => (
         <Card key={car.id} data-testid={`card-rent-car-${car.id}`}>
@@ -129,11 +132,14 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
               <p className="font-semibold">{money(car.dailyPrice)}<span className="text-xs font-normal text-muted-foreground">/day</span></p>
             </div>
             <p className="text-xs text-muted-foreground">Deposit {money(car.deposit)} held · {car.milesPerDay > 0 ? `${car.milesPerDay} miles a day, then ${money(car.extraMileFee)} a mile` : "unlimited miles"} · pick up at {car.pickupAddress ?? "the PG Ride lot"}</p>
-            {open === car.id
-              ? (signedIn
-                ? <RequestForm car={car} startsAt={from ? new Date(from).toISOString() : ""} endsAt={to ? new Date(to).toISOString() : ""} onDone={() => { setOpen(null); onBooked(); }} />
-                : <RentSignInPrompt action="rent" />)
-              : <Button className="w-full" onClick={() => setOpen(car.id)} data-testid={`button-rent-car-${car.id}`}>Rent this car</Button>}
+            <RentCarBookedNotice car={car} fromIso={fromIso} toIso={toIso} />
+            {car.bookedForWindow === true
+              ? null
+              : open === car.id
+                ? (signedIn
+                  ? <RequestForm car={car} startsAt={from ? new Date(from).toISOString() : ""} endsAt={to ? new Date(to).toISOString() : ""} onDone={() => { setOpen(null); onBooked(); }} />
+                  : <RentSignInPrompt action="rent" />)
+                : <Button className="w-full" onClick={() => setOpen(car.id)} data-testid={`button-rent-car-${car.id}`}>Rent this car</Button>}
           </CardContent>
         </Card>
       ))}
