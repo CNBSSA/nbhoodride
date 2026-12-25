@@ -84,7 +84,9 @@ export function RenderableRentalPhoto({ src, alt, className, carId, surface, ind
       <img
         src={src}
         alt={alt}
-        className={`w-full h-full object-cover rounded-md ${problem ? "opacity-0" : ""}`}
+        // The listing card's cover fits the whole photo on desktop (WO #11393);
+        // on a phone, and on the gallery's slides and thumbnails, it fills as before.
+        className={`w-full h-full object-cover ${surface === "cover" ? "md:object-contain" : ""} rounded-md ${problem ? "opacity-0" : ""}`}
         loading="lazy"
         onError={() => setImgFailed(true)}
         data-testid={photoTestId(carId, surface, index, total)}
