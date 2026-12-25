@@ -88,7 +88,10 @@ export function RentalCarPhotoGallery({ carId, make, model, year, photos }: Prop
         <RenderableRentalPhoto
           src={list[0]}
           alt={title}
-          className="block w-full h-40 relative"
+          // Phone: the 160px banner as it always was. Desktop (WO #11393): the
+          // card is as wide as the window, so that banner cut every photo into
+          // a thin slice; from 768px the frame is tall and shows the whole car.
+          className="block w-full h-40 md:h-96 relative bg-muted rounded-md"
           carId={carId}
           surface="cover"
           index={1}

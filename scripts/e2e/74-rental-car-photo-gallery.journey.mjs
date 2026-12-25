@@ -367,6 +367,19 @@ export async function run({ base, db, server }) {
       await page.locator('[data-testid="input-rent-dob"]').fill("1990-06-15");
       const btn = page.locator(`[data-testid="button-rent-car-photos-${carId}"]`);
       await btn.waitFor({ state: "visible", timeout: 15000 });
+      // WO #11393: on a desktop the card is as wide as the window, and a
+      // 160px banner that fills cut every car into a thin slice. The phone
+      // keeps its banner; the desktop frame is tall and fits the whole photo.
+      const cover = await btn.locator("img").first().evaluate((img) => {
+        const r = img.getBoundingClientRect();
+        return { fit: getComputedStyle(img).objectFit, w: Math.round(r.width), h: Math.round(r.height) };
+      });
+      if (w < 768) {
+        check(`viewport ${w}px: the listing photo is the phone banner it always was (160px, filled)`, cover.h === 160 && cover.fit === "cover", JSON.stringify(cover));
+      } else {
+        check(`viewport ${w}px: the listing photo is shown whole, never cropped`, cover.fit === "contain", JSON.stringify(cover));
+        check(`viewport ${w}px: the listing photo's frame is no thin slice (at least 300px tall, no wider than 4 to 1)`, cover.h >= 300 && cover.w / cover.h <= 4, JSON.stringify(cover));
+      }
       await btn.click();
       const dialog = dialogOf(page, carId);
       check(`viewport ${w}px: photo dialog opens`, await dialog.isVisible());
