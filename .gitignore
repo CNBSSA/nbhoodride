@@ -20,3 +20,6 @@ reliability-report.md
 
 # generated at build time (scripts/write-build-id.mjs)
 build-id.json
+
+# esbuild vitest bundle (WO #11156 OwnerCarForm render test)
+client/src/components/rental/.vitest-owner-car-form.mjs

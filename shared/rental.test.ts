@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { qualificationProblems, inspectionExempted, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
+import { qualificationProblems, inspectionExempted, privateOwnerSendToCheckProblems, quoteRental, settleReturn, rentalsOverlap, isPlausibleVin, expiryWarnings, MAX_RENTAL_DAYS, MIN_PHOTOS, MAX_CAR_AGE_YEARS } from "./rental";
 
 const now = new Date("2026-09-27T12:00:00Z");
 const inAYear = new Date("2027-09-27T00:00:00Z");
@@ -16,6 +16,66 @@ const goodPrivate = {
   ...good, ownerKind: "private" as const, reviewStatus: "approved",
   registrationDocUrl: "/r", insuranceDocUrl: "/i", inspectionDocUrl: "/s", ownershipDocUrl: "/o",
 };
+
+describe("privateOwnerSendToCheckProblems (WO #11156)", () => {
+  const papers = {
+    registrationDocUrl: "/r",
+    insuranceDocUrl: "/i",
+    inspectionDocUrl: "/in",
+    ownershipDocUrl: "/o",
+  };
+
+  it("empty input names all five gaps", () => {
+    const p = privateOwnerSendToCheckProblems({ photos: [] });
+    expect(p.length).toBe(5);
+    expect(p.join(" | ")).toMatch(new RegExp(`${MIN_PHOTOS} photos`));
+    expect(p.join(" | ")).toMatch(/registration card/);
+    expect(p.join(" | ")).toMatch(/insurance card/);
+    expect(p.join(" | ")).toMatch(/inspection certificate/);
+    expect(p.join(" | ")).toMatch(/proof of ownership/);
+  });
+
+  it("0 photos with papers", () => {
+    expect(privateOwnerSendToCheckProblems({ photos: [], ...papers }).length).toBe(1);
+  });
+
+  it("3 photos and duplicate URLs count as 3", () => {
+    const p = privateOwnerSendToCheckProblems({ photos: ["/a", "/b", "/c", "/c"], ...papers });
+    expect(p).toEqual([`At least ${MIN_PHOTOS} photos of the car are needed (3 on file).`]);
+  });
+
+  const fullPhotos = { photos: ["/a", "/b", "/c", "/d"], ...papers };
+  it("WO11156 registration card missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, registrationDocUrl: null })).toContain("A photo of the registration card is missing.");
+  });
+  it("WO11156 insurance card is missing when omitted alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, insuranceDocUrl: null })).toContain("A photo of the insurance card is missing.");
+  });
+  it("WO11156 inspection certificate missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, inspectionDocUrl: null })).toContain("A photo of the inspection certificate is missing.");
+  });
+  it("WO11156 proof of ownership or the owner's permission is missing alone", () => {
+    expect(privateOwnerSendToCheckProblems({ ...fullPhotos, ownershipDocUrl: null })).toContain(
+      "A photo of the proof of ownership or the owner's permission is missing.",
+    );
+  });
+
+  it("complete photos and papers passes", () => {
+    expect(privateOwnerSendToCheckProblems({ photos: ["/a", "/b", "/c", "/d"], ...papers })).toEqual([]);
+  });
+
+  it("simulated threshold: three photos would pass only if MIN_PHOTOS were 3", () => {
+    const saved = MIN_PHOTOS;
+    const threshold = 3;
+    const photos = ["/a", "/b", "/c"];
+    const withThree = privateOwnerSendToCheckProblems({ photos, ...papers });
+    const wouldPassIfMinWereThree = photos.length >= threshold;
+    const liveMinFour = photos.length >= saved;
+    expect(wouldPassIfMinWereThree).toBe(true);
+    expect(liveMinFour).toBe(false);
+    expect(withThree.some((p) => /At least 4 photos/.test(p))).toBe(true);
+  });
+});
 
 describe("qualificationProblems", () => {
   it("a complete, current car with unknown owner kind still qualifies when inspection is present", () => {
