@@ -133,9 +133,9 @@ describe("embedder: scripts/vitest-setup.mjs", () => {
   });
 });
 
-describe("embedder: scripts/e2e/61-public-rate-card.journey.mjs", () => {
+describe("embedder: scripts/e2e/65-public-rate-card.journey.mjs", () => {
   it("exports an async run hook for the journey harness", async () => {
-    const mod = await import("../scripts/e2e/61-public-rate-card.journey.mjs");
+    const mod = await import("../scripts/e2e/65-public-rate-card.journey.mjs");
     expect(typeof mod.run).toBe("function");
     expect(mod.run.length).toBe(1);
   });
