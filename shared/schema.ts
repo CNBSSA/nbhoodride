@@ -1737,6 +1737,13 @@ export const rentalBookings = pgTable("rental_bookings", {
   ownerCreditedAt: timestamp("owner_credited_at"),
   /** Stripe attempt per purpose (rental, deposit, extras); bumped only after a recorded decline (code review 2026-10-06). */
   paymentAttempts: jsonb("payment_attempts").$type<Record<string, number>>().notNull().default({}),
+  /**
+   * WO #11375: recorded consent at request (exact rental charge + deposit hold
+   * to the cent) and again at collection / return settlement. Never holds
+   * Stripe ids — only amounts, masked last4 and timestamps.
+   */
+  paymentConsent: jsonb("payment_consent").$type<Record<string, unknown>>(),
+  collectionConsent: jsonb("collection_consent").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
@@ -1785,6 +1792,8 @@ export const driverCarAssignments = pgTable("driver_car_assignments", {
   returnFromEarnings: decimal("return_from_earnings", { precision: 8, scale: 2 }),
   /** Stripe attempt for what is owed at return; bumped only after a recorded decline (code review 2026-10-06). */
   returnAttempt: integer("return_attempt").notNull().default(1),
+  /** WO #11375: recorded consent at request — weekly rent × weeks to the cent. */
+  paymentConsent: jsonb("payment_consent").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [

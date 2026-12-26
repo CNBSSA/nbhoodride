@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, tinyPdf, rentBookWithConsent, driverRentPaymentConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * Work #11346 — fictitious complete-car end-to-end proof (Keith Gate 1 cure 2).
@@ -38,7 +38,16 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "
  * Bites on the unfixed base (fleet missing inspection cannot list; old private
  * with valid inspection is age-blocked) and passes after the cure.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  // Since WO #11375 a rental request looks the saved card up with Stripe and
+  // records the renter's consent to the exact charge, so this journey runs on
+  // a server of its own with a loopback Stripe stand-in that lists the cards
+  // and declines every charge (as journey 30 does): nothing is ever charged,
+  // and hand-over still stops at the Stripe boundary.
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_wo11346", chargeMode: "decline" });
+  stub.state.extraPmIds = ["pm_e2e_wo11346_r", "pm_e2e_wo11346_d"];
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const seededRenter = new Session(base); await seededRenter.login(FIXTURES.rider.email);
   const owner = new Session(base); await owner.csrf();
@@ -229,7 +238,7 @@ export async function run({ base, db, server }) {
     const { rows: [renterRow] } = await db.query("SELECT user_id FROM rental_renters WHERE user_id=$1", [freshUser.id]);
     check("first-time fictitious renter has no stored licence/photo row", !renterRow);
 
-    const guestBook = await guest.req("POST", "/api/rent/bookings", { carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "W046RNT1" });
+    const guestBook = await rentBookWithConsent(guest, { carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "W046RNT1" });
     check("unsigned booking is refused with exact 401", guestBook.status === 401, `${guestBook.status} ${guestBook.json?.message ?? ""}`);
 
     const quote = await firstRenter.req("POST", "/api/rent/quote", { carId: fleetId, startsAt: from, endsAt: to });
@@ -237,21 +246,21 @@ export async function run({ base, db, server }) {
     check("quote prices to the cent from the car (rentalTotal 49.5, deposit 250)", quote.status === 200 && quote.json?.quote?.days === 1 && quote.json?.quote?.rentalTotal === 49.5 && quote.json?.quote?.deposit === 250, JSON.stringify(quote.json?.quote ?? quote.json));
     check("getListed path open for qualified fleet (quote available)", quote.json?.available === true, JSON.stringify(quote.json));
 
-    const blankLic = await firstRenter.req("POST", "/api/rent/bookings", {
+    const blankLic = await rentBookWithConsent(firstRenter, {
       carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "",
       licenceImageUrl: await upload(firstRenter),
       dateOfBirth: yearsAgo(36), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-01-15",
     });
     check("blank licence number refused with exact 400", blankLic.status === 400 && /licence number/i.test(blankLic.json?.message ?? ""), `${blankLic.status} ${blankLic.json?.message}`);
 
-    const noPhoto = await firstRenter.req("POST", "/api/rent/bookings", {
+    const noPhoto = await rentBookWithConsent(firstRenter, {
       carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "W046RNT1",
       dateOfBirth: yearsAgo(36), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-01-15",
     });
     check("missing licence photo refused with exact 400", noPhoto.status === 400 && /licence photo/i.test(noPhoto.json?.message ?? ""), `${noPhoto.status} ${noPhoto.json?.message}`);
 
     const licence = await upload(firstRenter);
-    const booked = await firstRenter.req("POST", "/api/rent/bookings", {
+    const booked = await rentBookWithConsent(firstRenter, {
       carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "W046RNT1", licenceImageUrl: licence,
       dateOfBirth: yearsAgo(36), licenceIssuedOn: yearsAgo(10), licenceExpiresOn: "2035-01-15", rentalTotal: 1,
     });
@@ -270,7 +279,7 @@ export async function run({ base, db, server }) {
 
     // Overlapping request against a holding booking — exact 409 (not list-only).
     const overlapLic = await upload(seededRenter);
-    const overlapAsk = await seededRenter.req("POST", "/api/rent/bookings", {
+    const overlapAsk = await rentBookWithConsent(seededRenter, {
       carId: fleetId, startsAt: from, endsAt: to, licenceNumber: "M123456789", licenceImageUrl: overlapLic,
     });
     check("overlapping booking request refused with exact 409", overlapAsk.status === 409 && /already booked/i.test(overlapAsk.json?.message ?? ""), `${overlapAsk.status} ${overlapAsk.json?.message}`);
@@ -323,7 +332,7 @@ export async function run({ base, db, server }) {
     // Lapsed hard document refused at confirm (fresh requested booking).
     const from2 = inDays(10), to2 = inDays(11);
     const licence2 = await upload(firstRenter);
-    const askConfirm = await firstRenter.req("POST", "/api/rent/bookings", {
+    const askConfirm = await rentBookWithConsent(firstRenter, {
       carId: fleetId, startsAt: from2, endsAt: to2, licenceNumber: "W046RNT1", licenceImageUrl: licence2,
     });
     check("fresh fleet booking taken while documents current", askConfirm.status === 200 && askConfirm.json?.status === "requested", `${askConfirm.status} ${askConfirm.json?.message}`);
@@ -345,7 +354,7 @@ export async function run({ base, db, server }) {
 
     // getListed / booking door still refuses a lapsed fleet (exact 404 from getListedCar).
     await db.query("UPDATE rental_cars SET registration_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [fleetId]);
-    const askLapsed = await firstRenter.req("POST", "/api/rent/bookings", {
+    const askLapsed = await rentBookWithConsent(firstRenter, {
       carId: fleetId, startsAt: inDays(14), endsAt: inDays(15), licenceNumber: "W046RNT1", licenceImageUrl: licence2,
     });
     check("lapsed fleet registration refuses booking/getListed with exact 404", askLapsed.status === 404 && /not available/i.test(askLapsed.json?.message ?? ""), `${askLapsed.status} ${askLapsed.json?.message}`);
@@ -354,7 +363,7 @@ export async function run({ base, db, server }) {
 
     section("5b. Private booking / owner confirm / collect; lapsed inspection at confirm+collect");
     const privFrom = inDays(12), privTo = inDays(13);
-    const privBook = await firstRenter.req("POST", "/api/rent/bookings", {
+    const privBook = await rentBookWithConsent(firstRenter, {
       carId: privateId, startsAt: privFrom, endsAt: privTo, licenceNumber: "W046RNT1", licenceImageUrl: licence2, rentalTotal: 1,
     });
     check("private car books at server price to the cent ($55.00 / deposit $200.00)", privBook.status === 200 && privBook.json?.rentalTotal === "55.00" && privBook.json?.deposit === "200.00" && privBook.json?.paymentStatus === "none", JSON.stringify(privBook.json?.message ?? { t: privBook.json?.rentalTotal, d: privBook.json?.deposit }));
@@ -384,7 +393,7 @@ export async function run({ base, db, server }) {
 
     // getListed still refuses private with lapsed inspection (exact 404).
     await db.query("UPDATE rental_cars SET inspection_expires = NOW() - interval '1 minute', status='listed' WHERE id=$1", [privateId]);
-    const askPriv = await firstRenter.req("POST", "/api/rent/bookings", {
+    const askPriv = await rentBookWithConsent(firstRenter, {
       carId: privateId, startsAt: inDays(16), endsAt: inDays(17), licenceNumber: "W046RNT1", licenceImageUrl: licence2,
     });
     check("private lapsed inspection refuses public booking/getListed with exact 404", askPriv.status === 404 && /not available/i.test(askPriv.json?.message ?? ""), `${askPriv.status} ${askPriv.json?.message}`);
@@ -415,7 +424,7 @@ export async function run({ base, db, server }) {
     await db.query("UPDATE rental_cars SET insurance_expires = $2, status='listed' WHERE id=$1", [fleetId, inAYear]);
     await admin.req("PATCH", `/api/admin/rental/cars/${fleetId}`, { insuranceExpires: inAYear, status: "listed" });
 
-    const drvAsk = await fleetDriver.req("POST", "/api/driver/fleet-car/request", { carId: fleetId, startsAt: inDays(25), weeks: 1, weeklyRent: 1 });
+    const drvAsk = await fleetDriver.req("POST", "/api/driver/fleet-car/request", { carId: fleetId, startsAt: inDays(25), weeks: 1, weeklyRent: 1, paymentConsent: driverRentPaymentConsent(200, 1) });
     check("dedicated driver request for fleet without inspection taken; nothing charged",
       drvAsk.status === 200 && drvAsk.json?.status === "requested" && drvAsk.json?.weeklyRent === "200.00" && drvAsk.json?.paymentStatus === "none",
       JSON.stringify(drvAsk.json?.message ?? drvAsk.json));
@@ -578,5 +587,7 @@ export async function run({ base, db, server }) {
     await db.query("DELETE FROM driver_profiles WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM users WHERE id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("UPDATE users SET stripe_customer_id=$2, stripe_payment_method_id=$3 WHERE id=$1", [FIXTURES.rider.id, cardBefore?.stripe_customer_id ?? null, cardBefore?.stripe_payment_method_id ?? null]).catch(() => {});
+    await stopServer(server);
+    await stub.close();
   }
 }

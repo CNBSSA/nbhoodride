@@ -1,5 +1,5 @@
 import {
-  Session, check, section, FIXTURES,
+  Session, check, section, FIXTURES, startServer, stopServer, rentBookWithConsent, rentalStripeStub,
   tinyPng, tinyJpeg, tinyGif, tinyWebp, tinyHeicSignature, tinyPdf,
 } from "./harness.mjs";
 
@@ -61,7 +61,23 @@ async function counterText(page, carId) {
  * WO #11374: listed rental cars expose every marketing photo on /rent (gallery +
  * API) and only while listed; papers, licence and handover photos stay private.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  // Since WO #11375 a rental request looks the saved card up with Stripe and
+  // records consent to the exact charge, so this journey runs on a server of
+  // its own with the loopback Stripe stand-in (charges succeed, as in journey
+  // 56: the handover and return legs need the rental to be collected).
+  const stub = await rentalStripeStub({ chargeMode: "succeed" });
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
+  try {
+    await runOn({ base, db, server, stub });
+  } finally {
+    await stopServer(server);
+    await stub.close();
+  }
+}
+
+async function runOn({ base, db, server, stub }) {
   const admin = new Session(base);
   const adminLogin = await admin.login(FIXTURES.admin.email);
   check("admin fixture login succeeds", adminLogin.status === 200, `${adminLogin.status}`);
@@ -260,7 +276,7 @@ export async function run({ base, db, server }) {
   check("gallery car still free on gallery dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(galleryFrom)}&to=${encodeURIComponent(galleryTo)}`)).json?.some((c) => c.id === carId));
   check("handover car free on handover dates", (await visitor.req("GET", `/api/rent/cars?from=${encodeURIComponent(handoverFrom)}&to=${encodeURIComponent(handoverTo)}`)).json?.some((c) => c.id === handoverCarId));
 
-  const reqBooking = await rider.req("POST", "/api/rent/bookings", {
+  const reqBooking = await rentBookWithConsent(rider, {
     carId: handoverCarId, startsAt: handoverFrom, endsAt: handoverTo, licenceNumber: "WO11374-FICT-LIC", licenceImageUrl: licence.path,
   });
   const bookingId = reqBooking.json?.id;
