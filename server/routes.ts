@@ -162,6 +162,7 @@ import {
   ACCEPTANCE_TIMEOUT_SECONDS,
   MAX_ASSIGNMENT_ATTEMPTS,
 } from "./rideWorkflowService";
+import { registerRateCardAdminRoutes, registerRateCardRiderDriverRoutes } from "./rateCardRoutes";
 import { opsAlert, formatOpsAlert } from "./telegramOps";
 import { riderAlert, setRiderAlertRecorder } from "./riderAlerts";
 import { reportError, errorReportingEnabled, flushErrorReports, droppedReports } from "./errorReporting";
@@ -6675,90 +6676,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // ── Full fare estimation with promo/shared discounts ──────────────────────
-  app.post('/api/rides/estimate-fare', isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = req.session?.userId || req.session?.testUserId || req.user?.claims?.sub;
-      const { pickupLocation, destinationLocation, driverId, wantsSharedRide } = req.body;
-
-      if (!pickupLocation || !destinationLocation) {
-        return res.status(400).json({ message: "pickupLocation and destinationLocation are required" });
-      }
-
-      // Calculate straight-line distance then apply road factor
-      const dLat = ((destinationLocation.lat - pickupLocation.lat) * Math.PI) / 180;
-      const dLng = ((destinationLocation.lng - pickupLocation.lng) * Math.PI) / 180;
-      const a =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos((pickupLocation.lat * Math.PI) / 180) *
-          Math.cos((destinationLocation.lat * Math.PI) / 180) *
-          Math.sin(dLng / 2) ** 2;
-      const straightLineMiles = 3958.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      const distanceMiles = straightLineMiles * 1.3;
-      const durationMinutes = Math.max(5, Math.round((distanceMiles / 25) * 60));
-
-      // Central platform rate — every ride is quoted at the same admin-set price,
-      // regardless of which driver takes it.
-      const rates = await storage.getPlatformRates();
-
-      // Get rider promo status
-      const rider = await storage.getUser(userId);
-      const promoRidesRemaining = rider?.promoRidesRemaining ?? 0;
-
-      const estimateVehicle = validateVehicleTypeInput(req.body.vehicleType ?? req.body.requestedVehicleType);
-      const estimate = estimateFare(distanceMiles, durationMinutes, {
-        vehicleType: estimateVehicle.valid ? estimateVehicle.type : "standard",
-        rates,
-        promoRidesRemaining,
-        wantsSharedRide: !!wantsSharedRide,
-        sharedDiscountPct: 30,
-      });
-
-      res.json({
-        ...estimate,
-        promoRidesRemaining,
-        acceptanceTimeoutSeconds: ACCEPTANCE_TIMEOUT_SECONDS,
-        maxAssignmentAttempts: MAX_ASSIGNMENT_ATTEMPTS,
-      });
-    } catch (error) {
-      console.error("Error estimating fare:", error);
-      res.status(500).json({ message: "Failed to estimate fare" });
-    }
-  });
-
-  // ── Ride receipt endpoint ─────────────────────────────────────────────────
-  app.get('/api/rides/:rideId/receipt', isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = req.session?.userId || req.session?.testUserId || req.user?.claims?.sub;
-      const { rideId } = req.params;
-
-      const ride = await storage.getRide(rideId);
-      if (!ride) return res.status(404).json({ message: "Ride not found" });
-
-      // Only rider, driver, or admin may view receipt
-      const user = await storage.getUser(userId);
-      const isParticipant = ride.riderId === userId || ride.driverId === userId;
-      const isAdmin = user?.isAdmin || user?.isSuperAdmin;
-      if (!isParticipant && !isAdmin) {
-        return res.status(403).json({ message: "Not authorized to view this receipt" });
-      }
-
-      if (ride.status !== "completed") {
-        return res.status(400).json({ message: "Receipt is only available for completed rides" });
-      }
-
-      const driverUser = ride.driverId ? await storage.getUser(ride.driverId) : null;
-      const driverName = driverUser
-        ? `${driverUser.firstName || ''} ${driverUser.lastName?.[0] || ''}.`.trim()
-        : "Your driver";
-
-      const receipt = buildRideReceipt(ride as any, driverName, { walletEnabled: featureFlags.walletEnabled, rates: await storage.getPlatformRates() });
-      res.json(receipt);
-    } catch (error) {
-      console.error("Error fetching ride receipt:", error);
-      res.status(500).json({ message: "Failed to fetch receipt" });
-    }
-  });
+  registerRateCardRiderDriverRoutes(app, { storage, walletEnabled: featureFlags.walletEnabled }, isAuthenticated);
 
   // ── Shared ride pickup order optimization ─────────────────────────────────
   app.get('/api/shared-rides/:groupId/pickup-order', isAuthenticated, async (req: any, res) => {
@@ -6882,137 +6800,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Error finding driver:", error);
       res.status(500).json({ message: "Failed to find driver" });
-    }
-  });
-
-  // Fare calculation endpoint
-  // The rate card as the rider's picker and the driver's vehicle settings
-  // need it: what XL and SUV cost relative to Standard.
-  app.get('/api/fares/rates', isAuthenticated, async (_req: any, res) => {
-    try {
-      const rates = await storage.getPlatformRates();
-      res.json({ ...rates, vehicleRule: vehicleFareRuleSentence(rates) });
-    } catch (error) {
-      res.status(500).json({ message: "Failed to load fare rates" });
-    }
-  });
-
-  app.post('/api/rides/calculate-fare', isAuthenticated, async (req: any, res) => {
-    try {
-      const { distance, duration, driverId } = req.body;
-      const userId = req.session?.userId || req.session?.testUserId || req.user?.claims?.sub;
-      
-      if (!distance || !duration) {
-        return res.status(400).json({ message: "Distance and duration required" });
-      }
-      const vehicleCheck = validateVehicleTypeInput(req.body.vehicleType ?? req.body.requestedVehicleType);
-      if (!vehicleCheck.valid) return res.status(400).json({ message: vehicleCheck.error });
-      const vehicleType = vehicleCheck.type ?? "standard";
-
-      // Central platform rate — one price app-wide, regardless of driver.
-      const rates = await storage.getPlatformRates();
-
-      const baseFare = rates.baseFare;
-      const timeCharge = rates.perMinuteRate * duration;
-      const distanceCharge = rates.perMileRate * distance;
-      const surgeAdjustment = rates.surgeAdjustment;
-      const subtotal = baseFare + timeCharge + distanceCharge + surgeAdjustment;
-      const standardTotal = Math.max(rates.minimumFare, Math.min(100, subtotal));
-      // Vehicle class (shared/vehicleTypes.ts): XL and SUV multiply the
-      // standard fare; the $100 cap still applies.
-      const vehicleMultiplier = vehicleFareMultiplier(vehicleType, rates);
-      const total = Math.min(100, Math.round(standardTotal * vehicleMultiplier * 100) / 100);
-      const vehicleAdjustment = Math.round((total - standardTotal) * 100) / 100;
-      
-      // Check if rider has promo rides remaining
-      let promoDiscount = 0;
-      let promoRidesRemaining = 0;
-      if (userId) {
-        try {
-          const rider = await storage.getUser(userId);
-          promoRidesRemaining = rider?.promoRidesRemaining ?? 0;
-          if (promoRidesRemaining > 0) {
-            promoDiscount = Math.min(5, total);
-          }
-        } catch { /* non-critical */ }
-      }
-
-      res.json({
-        baseFare: parseFloat(baseFare.toFixed(2)),
-        timeCharge: parseFloat(timeCharge.toFixed(2)),
-        distanceCharge: parseFloat(distanceCharge.toFixed(2)),
-        surgeAdjustment: parseFloat(surgeAdjustment.toFixed(2)),
-        subtotal: parseFloat(subtotal.toFixed(2)),
-        total: parseFloat(total.toFixed(2)),
-        promoDiscount: parseFloat(promoDiscount.toFixed(2)),
-        promoRidesRemaining,
-        totalAfterPromo: parseFloat(Math.max(0, total - promoDiscount).toFixed(2)),
-        vehicleType,
-        vehicleMultiplier,
-        vehicleAdjustment,
-        standardTotal: parseFloat(standardTotal.toFixed(2)),
-        rates: {
-          minimumFare: rates.minimumFare,
-          baseFare: rates.baseFare,
-          perMinuteRate: rates.perMinuteRate,
-          perMileRate: rates.perMileRate,
-          surgeAdjustment: rates.surgeAdjustment,
-          xlMultiplier: rates.xlMultiplier,
-          suvMultiplier: rates.suvMultiplier,
-        },
-        formula: `Base $${rates.baseFare.toFixed(2)} + ($${rates.perMinuteRate}/min × ${duration} min) + ($${rates.perMileRate}/mi × ${distance} mi)${vehicleMultiplier !== 1 ? ` × ${formatMultiplier(vehicleMultiplier)} ${VEHICLE_LABELS[vehicleType]}` : ""}`
-      });
-    } catch (error) {
-      console.error("Error calculating fare:", error);
-      res.status(500).json({ message: "Failed to calculate fare" });
-    }
-  });
-
-  // Driver rate card endpoints
-  app.get('/api/driver/rate-card', isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = req.session?.userId || req.session?.testUserId || req.user?.claims?.sub;
-
-      // Rates are set centrally by PG Ride — return the platform rate read-only
-      // so any legacy client that reads this sees the one price everyone uses.
-      const rates = await storage.getPlatformRates();
-      res.json({
-        driverId: userId,
-        minimumFare: rates.minimumFare.toFixed(2),
-        baseFare: rates.baseFare.toFixed(2),
-        perMinuteRate: rates.perMinuteRate.toFixed(4),
-        perMileRate: rates.perMileRate.toFixed(4),
-        surgeAdjustment: rates.surgeAdjustment.toFixed(2),
-        centrallySet: true,
-      });
-    } catch (error) {
-      console.error("Error fetching rate card:", error);
-      res.status(500).json({ message: "Failed to fetch rate card" });
-    }
-  });
-
-  app.put('/api/driver/rate-card', isAuthenticated, async (_req: any, res) => {
-    // Drivers no longer set their own price — PG Ride sets one central rate.
-    res.status(403).json({ message: "Fares are set centrally by PG Ride and can't be changed per driver." });
-  });
-
-  // Public rate lookup (used for fare estimation). Always the central rate.
-  app.get('/api/driver/:driverId/rate-card', async (req: any, res) => {
-    try {
-      const { driverId } = req.params;
-      const rates = await storage.getPlatformRates();
-      res.json({
-        driverId,
-        minimumFare: rates.minimumFare.toFixed(2),
-        baseFare: rates.baseFare.toFixed(2),
-        perMinuteRate: rates.perMinuteRate.toFixed(4),
-        perMileRate: rates.perMileRate.toFixed(4),
-        surgeAdjustment: rates.surgeAdjustment.toFixed(2),
-        centrallySet: true,
-      });
-    } catch (error) {
-      console.error("Error fetching rate card:", error);
-      res.status(500).json({ message: "Failed to fetch rate card" });
     }
   });
 
@@ -7142,67 +6929,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // The auditable queue behind the real-time WebSocket push. Admins can pull
   // the full incident list (including any that arrived while no dashboard was
   // open) and acknowledge / resolve them.
-  // ── Central pricing (admin sets the one rate that applies to every ride) ──
-  app.get('/api/admin/rate-card', isAdminOrSessionAuth, async (_req: any, res) => {
-    try {
-      const card = await storage.getPlatformRateCard();
-      const rates = await storage.getPlatformRates();
-      res.json({ card: card ?? null, rates });
-    } catch (error) {
-      console.error("Error fetching platform rate:", error);
-      res.status(500).json({ message: "Failed to fetch platform rate" });
-    }
-  });
-
-  app.put('/api/admin/rate-card', isAdminOrSessionAuth, async (req: any, res) => {
-    try {
-      const num = (v: any) => (v === undefined || v === null || v === "" ? undefined : Number(v));
-      const fields = {
-        minimumFare: num(req.body.minimumFare),
-        baseFare: num(req.body.baseFare),
-        perMinuteRate: num(req.body.perMinuteRate),
-        perMileRate: num(req.body.perMileRate),
-        surgeAdjustment: num(req.body.surgeAdjustment),
-        xlMultiplier: num(req.body.xlMultiplier),
-        suvMultiplier: num(req.body.suvMultiplier),
-      };
-      // Bounds keep every value inside its DECIMAL(8,x) column (so an over-large
-      // number returns a clean 400, not a Postgres-overflow 500) AND preserve the
-      // money invariants: minimumFare can't exceed the hard $100 per-ride cap, and
-      // surgeAdjustment may be negative so an app-wide flat discount is possible.
-      const bounds: Record<string, { min: number; max: number }> = {
-        minimumFare: { min: 0, max: 100 },
-        baseFare: { min: 0, max: 100 },
-        perMileRate: { min: 0, max: 50 },
-        perMinuteRate: { min: 0, max: 20 },
-        surgeAdjustment: { min: -50, max: 50 },
-        // Vehicle classes can't be cheaper than Standard, and 5× is already absurd.
-        xlMultiplier: { min: 1, max: 5 },
-        suvMultiplier: { min: 1, max: 5 },
-      };
-      for (const [k, v] of Object.entries(fields)) {
-        if (v === undefined) continue;
-        const b = bounds[k];
-        if (!Number.isFinite(v) || v < b.min || v > b.max) {
-          return res.status(400).json({ message: `${k} must be a number between ${b.min} and ${b.max}.` });
-        }
-      }
-      const patch: any = {};
-      if (fields.minimumFare !== undefined) patch.minimumFare = fields.minimumFare.toFixed(2);
-      if (fields.baseFare !== undefined) patch.baseFare = fields.baseFare.toFixed(2);
-      if (fields.perMinuteRate !== undefined) patch.perMinuteRate = fields.perMinuteRate.toFixed(4);
-      if (fields.perMileRate !== undefined) patch.perMileRate = fields.perMileRate.toFixed(4);
-      if (fields.surgeAdjustment !== undefined) patch.surgeAdjustment = fields.surgeAdjustment.toFixed(2);
-      if (fields.xlMultiplier !== undefined) patch.xlMultiplier = fields.xlMultiplier.toFixed(2);
-      if (fields.suvMultiplier !== undefined) patch.suvMultiplier = fields.suvMultiplier.toFixed(2);
-      const card = await storage.upsertPlatformRateCard(patch, req.adminUser.id);
-      await storage.logAdminAction(req.adminUser.id, 'update_platform_rate', 'platform_rate_card', card.id, patch);
-      res.json({ card, rates: await storage.getPlatformRates() });
-    } catch (error) {
-      console.error("Error updating platform rate:", error);
-      res.status(500).json({ message: "Failed to update platform rate" });
-    }
-  });
+  registerRateCardAdminRoutes(app, { storage }, isAdminOrSessionAuth);
 
   /**
    * Send an operational announcement to riders and/or drivers.

@@ -17,6 +17,7 @@ import {
   ANNOUNCEMENT_TITLE_MAX,
   type AnnouncementAudience,
 } from "@shared/announcementPolicy";
+import { adminPricingPreviewFare } from "@shared/rateCardConsumer";
 import {
   LayoutDashboard, Users, Car, MapPin, AlertTriangle, Building2,
   DollarSign, Award, TrendingUp, Shield, Activity,
@@ -1232,13 +1233,7 @@ function PricingPanel() {
   ];
 
   // Example fare preview for a typical 5-mile, 15-minute trip.
-  const preview = (() => {
-    const b = parseFloat(form.baseFare || "0"), pm = parseFloat(form.perMileRate || "0");
-    const pmin = parseFloat(form.perMinuteRate || "0"), min = parseFloat(form.minimumFare || "0"), s = parseFloat(form.surgeAdjustment || "0");
-    if ([b, pm, pmin, min, s].some((n) => !Number.isFinite(n))) return null;
-    const raw = b + pm * 5 + pmin * 15 + s;
-    return Math.max(raw, min).toFixed(2);
-  })();
+  const preview = adminPricingPreviewFare(form);
 
   if (isLoading) return <div data-testid="loading-pricing">Loading pricing…</div>;
 

@@ -22,7 +22,13 @@ import { BRAND } from "@shared/branding";
 import { SUPPORT_CONTACTS } from "@shared/supportContacts";
 import { LEGAL_LAST_UPDATED, LEGAL_PAGES, type LegalPageKind, type LegalSection } from "@shared/legalContent";
 import { GROUP_RATE_POLICY_SENTENCE } from "@shared/groupRatePolicy";
-import { vehicleFareRuleSentence, type VehicleRateOptions } from "@shared/vehicleTypes";
+import { DEFAULT_PLATFORM_RATES, mergePlatformRates, type PlatformRates } from "@shared/platformRates";
+import {
+  publicRateCardSectionHtml,
+  publicRateCardUnavailableSectionHtml,
+  VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE,
+} from "@shared/publicRateCard";
+import { vehicleFareRuleSentence } from "@shared/vehicleTypes";
 import { storage } from "./storage";
 import { featureFlags } from "./featureFlags";
 
@@ -64,16 +70,55 @@ const PAGE_CSS = `<style>
   .cta.secondary { background: transparent; color: #1971c2; border: 1px solid #1971c2; }
   footer { border-top: 1px solid #e6e8eb; margin-top: 48px; padding: 28px 0 48px; color: #6b7178; font-size: .9rem; }
   footer a { color: #6b7178; }
+  table.rate-card { border-collapse: collapse; width: 100%; max-width: 420px; margin-top: 10px; font-size: .98rem; }
+  table.rate-card th, table.rate-card td { padding: 8px 6px; border-bottom: 1px solid #e6e8eb; text-align: left; }
+  table.rate-card td:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  table.rate-card th:last-child { text-align: right; }
+  .note { color: #6b7178; font-size: .9rem; }
   @media (prefers-color-scheme: dark) {
     body { background: #101418; color: #e6e8eb; }
     .card { border-color: #2b3138; }
     .card p { color: #aeb4bb; }
     footer { border-color: #2b3138; color: #99a0a8; }
     footer a { color: #99a0a8; }
+    table.rate-card th, table.rate-card td { border-color: #2b3138; }
+    .note { color: #99a0a8; }
   }
 </style>`;
 
-function renderAboutPage(vehicleRates: VehicleRateOptions = {}): string {
+export type AboutRateCardResolution =
+  | { availability: "live"; rates: PlatformRates }
+  | { availability: "unavailable" };
+
+/** Loads the live platform rate card for public pages; read failures must not show code defaults as live. */
+export async function resolveAboutPlatformRates(): Promise<AboutRateCardResolution> {
+  try {
+    return { availability: "live", rates: await storage.getPlatformRates() };
+  } catch {
+    return { availability: "unavailable" };
+  }
+}
+
+/** Responses that include the dynamic rate card — no stale cached figures after an admin edit. */
+export const PUBLIC_RATE_CARD_CACHE_CONTROL = "no-cache, must-revalidate";
+
+type RenderAboutInput = Partial<PlatformRates> | AboutRateCardResolution;
+
+function normalizeAboutInput(input: RenderAboutInput = {}): AboutRateCardResolution {
+  if (input && typeof input === "object" && "availability" in input) return input;
+  return { availability: "live", rates: mergePlatformRates(input as Partial<PlatformRates>) };
+}
+
+export function renderAboutPage(platformRatesInput: RenderAboutInput = {}): string {
+  const resolved = normalizeAboutInput(platformRatesInput);
+  const howItWorksVehicleLine =
+    resolved.availability === "live"
+      ? esc(vehicleFareRuleSentence(resolved.rates))
+      : esc(VEHICLE_FARE_RULE_WHEN_RATE_CARD_UNAVAILABLE);
+  const rateCardSection =
+    resolved.availability === "live"
+      ? publicRateCardSectionHtml(resolved.rates, esc)
+      : publicRateCardUnavailableSectionHtml(esc);
   const year = 2026; // Date.* is unavailable in some sandboxes; a static year is fine for a footer.
   // Lean mode: describe a plain per-ride card-charge rideshare — no stored-value
   // wallet ("prepaid balance"), no marketplace/driver-payout language, no
@@ -151,11 +196,13 @@ ${PAGE_CSS}
     <section>
       <h2>How it works</h2>
       <div class="cards">
-        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${esc(vehicleFareRuleSentence(vehicleRates))}</p></div>
+        <div class="card"><h3>1. Book a ride</h3><p>Enter your pickup and destination. See a transparent fare up front — no surge pricing. ${howItWorksVehicleLine}</p></div>
         <div class="card"><h3>2. Match with a driver</h3><p>A background-checked neighborhood driver accepts and picks you up.</p></div>
         <div class="card"><h3>3. Ride &amp; pay</h3><p>${rideAndPay}</p></div>
       </div>
     </section>
+
+    ${rateCardSection}
 
     <section>
       <h2>Where we operate</h2>
@@ -478,13 +525,12 @@ export function registerPublicPages(app: Express): void {
   const serveAbout = async (_req: Request, res: Response) => {
     // The vehicle-class multipliers are admin-editable, so read the rate
     // card; fall back to the defaults if the database is unreachable.
-    const vehicleRates = await storage.getPlatformRates().catch(() => ({}));
+    const platformRates = await resolveAboutPlatformRates();
     res
       .status(200)
       .type("html")
-      // Cacheable but revalidated — content is static but rarely changes.
-      .set("Cache-Control", "public, max-age=300, must-revalidate")
-      .send(renderAboutPage(vehicleRates));
+      .set("Cache-Control", PUBLIC_RATE_CARD_CACHE_CONTROL)
+      .send(renderAboutPage(platformRates));
   };
 
   app.get("/about", serveAbout);

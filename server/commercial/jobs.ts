@@ -67,6 +67,15 @@ export interface BookedJob {
 const isLocation = (v: any): v is Location =>
   !!v && Number.isFinite(v.lat) && Number.isFinite(v.lng) && typeof v.address === "string" && v.address.trim().length > 0;
 
+/** Same rate object bookJob quotes with — storage card plus default multipliers. */
+export async function loadCommercialQuoteRates(storage: Pick<IStorage, "getPlatformRates">) {
+  return {
+    xlMultiplier: DEFAULT_VEHICLE_FARE_MULTIPLIERS.xl,
+    suvMultiplier: DEFAULT_VEHICLE_FARE_MULTIPLIERS.suv,
+    ...(await storage.getPlatformRates()),
+  };
+}
+
 export async function bookJob(storage: IStorage, input: BookJobInput, now: Date = new Date()): Promise<BookedJob> {
   const org = await getOrganization(input.organizationId);
   if (!org) throw new CommercialError("Organization not found.", 404);
@@ -90,8 +99,7 @@ export async function bookJob(storage: IStorage, input: BookJobInput, now: Date 
   const validation = await validateRideRequest(input.requesterId, input.pickup, input.destination);
   if (!validation.valid) throw new CommercialError(validation.error ?? "That trip cannot be booked.");
 
-  // The live rate card; the defaults fill any multiplier an older row lacks.
-  const rates = { xlMultiplier: DEFAULT_VEHICLE_FARE_MULTIPLIERS.xl, suvMultiplier: DEFAULT_VEHICLE_FARE_MULTIPLIERS.suv, ...(await storage.getPlatformRates()) };
+  const rates = await loadCommercialQuoteRates(storage);
   const route = estimateRoute([input.pickup, input.destination]);
   const miles = route.miles > 0 ? route.miles : (validation.distanceMiles ?? 0);
   const minutes = route.minutes > 0 ? route.minutes : (validation.durationMinutes ?? 0);

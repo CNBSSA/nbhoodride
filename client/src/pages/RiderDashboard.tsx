@@ -48,6 +48,8 @@ import {
   Loader2, CheckCircle, Route, ThumbsUp, Search, Calendar, DollarSign, CalendarClock, UserCheck, Users, AlertTriangle, Bus, Repeat
 } from "lucide-react";
 import { describePlanDays, describePlanTime } from "@shared/weeklyPlan";
+import { riderDashboardDriverCardFareBand } from "@shared/rateCardConsumer";
+import type { PlatformRates } from "@shared/platformRates";
 import { format } from "date-fns";
 
 interface Driver {
@@ -81,13 +83,6 @@ function calculateDistance(lat1: number, lng1: number, lat2: number, lng2: numbe
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function estimateFare(miles: number): string {
-  const roadMiles = miles * 1.3;
-  const durationMinutes = Math.round((roadMiles / 25) * 60);
-  const total = Math.max(7.65, Math.min(100, 4.00 + 0.29 * durationMinutes + 0.90 * roadMiles));
-  if (total <= 10) return `$${total.toFixed(2)}`;
-  return `$${Math.max(7.65, Math.round(total - 1))}-${Math.min(100, Math.round(total + 1.5))}`;
-}
 
 function estimateArrival(miles: number): string {
   const minutes = Math.max(1, Math.round((miles * 1.3 / 25) * 60));
@@ -237,6 +232,11 @@ export default function RiderDashboard() {
     address: geocodeData?.address || (location ? "Getting address..." : "Maryland, MD"),
   };
 
+  const { data: fareRates } = useQuery<PlatformRates & { vehicleRule?: string }>({
+    queryKey: ["/api/fares/rates"],
+    staleTime: 5 * 60_000,
+  });
+
   const { data: nearbyDrivers = [], isLoading: driversLoading } = useQuery<any[]>({
     queryKey: ['/api/rides/nearby-drivers', userLocation.lat, userLocation.lng, requestedVehicleType],
     queryFn: async () => {
@@ -342,7 +342,9 @@ export default function RiderDashboard() {
         vehicle: driver.vehicles[0]
           ? `${driver.vehicles[0].year} ${driver.vehicles[0].make} ${driver.vehicles[0].model}${driver.vehicles[0].isEv ? " ⚡" : ""}${driver.vehicles[0].vehicleType && driver.vehicles[0].vehicleType !== "standard" ? ` · ${VEHICLE_TYPE_LABELS[driver.vehicles[0].vehicleType as VehicleType] ?? driver.vehicles[0].vehicleType}` : ""}`
           : "Vehicle",
-        estimatedFare: estimateFare(distMiles),
+        estimatedFare: fareRates
+          ? riderDashboardDriverCardFareBand(distMiles, fareRates)
+          : "—",
         estimatedTime: estimateArrival(distMiles),
         isVerifiedNeighbor: driver.isVerifiedNeighbor,
         profileImage: driver.user.profileImageUrl,
