@@ -17,13 +17,13 @@ import {
   formatMaskedCardLine,
   type SavedCardSummary,
 } from '@shared/paymentMethodDisplay';
+import { safeInAppPath } from '@shared/safeReturnPath';
 
 /** Safe in-app return path from ?return= (WO #11375: rental keeps dates/form). */
 function cardSetupReturnTo(): string {
   if (typeof window === "undefined") return "/";
   const raw = new URLSearchParams(window.location.search).get("return");
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/";
-  return raw;
+  return safeInAppPath(raw);
 }
 
 /** Header with a back link — Profile by default, or ?return= (e.g. /rent?from=…).

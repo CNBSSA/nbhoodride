@@ -246,6 +246,20 @@ export function renterView(b: RentalBooking) {
   };
 }
 
+/**
+ * A booking as the car's private owner sees it: the renter's first name and
+ * licence are added by the caller; no payment ids ever — not the intents,
+ * and not the card the renter consented to (Work #11375).
+ */
+export function ownerBookingView<T extends Record<string, any>>(b: T) {
+  const { chargeIntentId, depositIntentId, beyondDepositIntentId, ...rest } = b;
+  return {
+    ...rest,
+    paymentConsent: consentWithoutPaymentMethodId(rest.paymentConsent),
+    collectionConsent: consentWithoutPaymentMethodId(rest.collectionConsent),
+  };
+}
+
 export async function listAllBookings() {
   const rows = await db.select({ b: rentalBookings, c: rentalCars }).from(rentalBookings)
     .innerJoin(rentalCars, eq(rentalCars.id, rentalBookings.carId)).orderBy(desc(rentalBookings.createdAt)).limit(200);

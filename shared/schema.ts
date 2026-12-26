@@ -1739,8 +1739,10 @@ export const rentalBookings = pgTable("rental_bookings", {
   paymentAttempts: jsonb("payment_attempts").$type<Record<string, number>>().notNull().default({}),
   /**
    * WO #11375: recorded consent at request (exact rental charge + deposit hold
-   * to the cent) and again at collection / return settlement. Never holds
-   * Stripe ids — only amounts, masked last4 and timestamps.
+   * to the cent) and again at collection / return settlement. Holds amounts,
+   * masked last4, timestamps and the id of the card consented to (so a
+   * changed card is caught); that id is for PG Ride only and is stripped
+   * from what a renter, a driver and a car's owner are sent.
    */
   paymentConsent: jsonb("payment_consent").$type<Record<string, unknown>>(),
   collectionConsent: jsonb("collection_consent").$type<Record<string, unknown>>(),

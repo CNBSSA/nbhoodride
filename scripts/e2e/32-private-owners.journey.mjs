@@ -91,9 +91,14 @@ export async function run({ db }) {
     const theirs = await owner.req("GET", "/api/rent/my-cars/bookings");
     const row = (theirs.json ?? []).find((b) => b.id === bId);
     check("the owner sees the request with the renter's first name and licence, and no payment ids", row?.renter?.firstName && row?.licenceNumber === "M123456789" && !("chargeIntentId" in (row ?? {})), JSON.stringify(row && Object.keys(row)));
+    const { rows: [stored] } = await db.query("SELECT payment_consent FROM rental_bookings WHERE id=$1", [bId]);
+    check("the renter's consent is stored with the card it names", typeof stored?.payment_consent?.paymentMethodId === "string" && stored.payment_consent.paymentMethodId.startsWith("pm_"), JSON.stringify(stored?.payment_consent));
+    check("the owner's list shows the consent without the renter's card id", row?.paymentConsent?.kind === "rental_request" && !("paymentMethodId" in (row?.paymentConsent ?? {})) && !JSON.stringify(row ?? {}).includes("pm_"), JSON.stringify(row?.paymentConsent));
     check("and may open the renter's licence photo", (await owner.req("GET", licence)).status === 200);
     check("someone else cannot accept it", (await stranger.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`)).status === 404);
-    check("the owner accepts it", (await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`)).json?.status === "confirmed");
+    const accepted = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`);
+    check("the owner accepts it", accepted.json?.status === "confirmed");
+    check("the answer to the owner's accept carries no card id and no payment ids", !JSON.stringify(accepted.json ?? {}).includes("pm_") && !("chargeIntentId" in (accepted.json ?? {})) && !("depositIntentId" in (accepted.json ?? {})), JSON.stringify(accepted.json?.paymentConsent));
     const handPhotos = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
     const hand = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/collect`, { odometer: 30000, photos: handPhotos });
     check("the owner's hand-over charges the renter first; when that fails, the car stays", hand.status === 402, `${hand.status} ${hand.json?.message}`);
@@ -104,6 +109,7 @@ export async function run({ db }) {
     check("while the car is out, the owner cannot change what it is", midRental.status === 409 && /out on a rental/.test(midRental.json?.message ?? ""), `${midRental.status} ${midRental.json?.message}`);
     const returned = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/return`, { odometer: 30120, photos: handPhotos });
     check("the owner takes it back on time and the rental closes", returned.status === 200 && returned.json?.status === "closed", JSON.stringify(returned.json?.message ?? returned.json?.status));
+    check("the answer to the owner's take-back carries no payment ids either", !("chargeIntentId" in (returned.json ?? {})) && !("depositIntentId" in (returned.json ?? {})) && !("beyondDepositIntentId" in (returned.json ?? {})) && !/pi_e2e_own|pm_/.test(JSON.stringify(returned.json ?? {})), Object.keys(returned.json ?? {}).filter((k) => /intent/i.test(k)).join(","));
 
     section("The owner is credited 90% of what the rental collected, once");
     const { rows: [shares] } = await db.query("SELECT owner_share, platform_share, owner_credited_at FROM rental_bookings WHERE id=$1", [bId]);
