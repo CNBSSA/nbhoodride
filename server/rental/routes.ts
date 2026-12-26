@@ -18,7 +18,7 @@ import {
 } from "./bookings";
 import { runRentalSweep } from "./sweep";
 import { recordEngineCutOff, recordEngineRestored, runOverdueWatch } from "./overdue";
-import { createOwnerCar, getOwnerPayout, listOwnerBookings, listOwnerCars, ownerAct, reviewOwnerCar, saveOwnerPayout, updateOwnerCar } from "./owners";
+import { createOwnerCar, deleteOwnerCar, getOwnerPayout, listOwnerBookings, listOwnerCars, ownerAct, reviewOwnerCar, saveOwnerPayout, updateOwnerCar } from "./owners";
 import { OWNER_TERMS_SENTENCE } from "@shared/rental";
 import {
   assignFleetCar, cancelFleetRequest, chargeDamage, chargeDueWeek, declineFleetRequest, extendFleetCar, handOverFleetCar,
@@ -99,6 +99,9 @@ export function registerRentalRoutes(app: Express, deps: RentalDeps): void {
   });
   app.patch("/api/rent/my-cars/:id", gate, isAuthenticated, async (req, res) => {
     try { res.json(await updateOwnerCar(userIdOf(req), String(req.params.id), req.body ?? {})); } catch (err) { fail(res, err, "Could not update your car"); }
+  });
+  app.delete("/api/rent/my-cars/:id", gate, isAuthenticated, async (req, res) => {
+    try { res.json(await deleteOwnerCar(userIdOf(req), String(req.params.id))); } catch (err) { fail(res, err, "Could not delete your car"); }
   });
   app.put("/api/rent/owner-payout", gate, isAuthenticated, async (req, res) => {
     try { res.json(await saveOwnerPayout(userIdOf(req), req.body ?? {})); } catch (err) { fail(res, err, "Could not save how you are paid"); }

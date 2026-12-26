@@ -12,7 +12,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import { rentalBookings, rentalCars, rentalOwnerProfiles, rentalRenters, users, walletTransactions, type RentalBooking } from "@shared/schema";
-import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerSplit, qualificationProblems } from "@shared/rental";
+import { OWNER_PAYOUT_METHODS, drivingRecordCurrent, money, ownerCarDeleteProblem, ownerSplit, qualificationProblems } from "@shared/rental";
 import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
 import { riderBookingBlock } from "../rideWorkflowService";
@@ -65,6 +65,31 @@ export async function updateOwnerCar(ownerId: string, carId: string, body: any) 
     opsAlert(formatOpsAlert("🔑 A private car changed: check it again", [["Car", `${car.year} ${car.make} ${car.model} (${car.licensePlate})`], ["Next", "Admin, Car rental"]]));
   }
   return car;
+}
+
+/**
+ * An owner withdraws their own car (Work #11392). Only their own private car,
+ * only while it is off the list, and only when no rental was ever asked for
+ * on it; anyone else's car, and a PG Ride car, read as not found. The car's
+ * row is locked while the rentals are counted, so a request arriving at the
+ * same moment cannot be orphaned.
+ */
+export async function deleteOwnerCar(ownerId: string, carId: string): Promise<{ deleted: true }> {
+  const car = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(rentalCars).where(eq(rentalCars.id, carId)).for("update");
+    if (!row || row.ownerKind !== "private" || row.ownerUserId !== ownerId) throw new RentalError("Car not found.", 404);
+    const [{ n }] = await tx.select({ n: sql<number>`count(*)::int` }).from(rentalBookings).where(eq(rentalBookings.carId, carId));
+    const problem = ownerCarDeleteProblem(row, Number(n));
+    if (problem) throw new RentalError(problem, 409);
+    await tx.delete(rentalCars).where(eq(rentalCars.id, carId));
+    return row;
+  });
+  opsAlert(formatOpsAlert("🔑 A private car was deleted by its owner", [
+    ["Car", `${car.year} ${car.make} ${car.model} (${car.licensePlate})`],
+    ["Was", car.reviewStatus === "approved" ? "checked, off the list" : car.reviewStatus === "rejected" ? "sent back" : "waiting to be checked"],
+    ["Next", "Nothing to do; it has left the review queue."],
+  ]));
+  return { deleted: true };
 }
 
 export async function listOwnerCars(ownerId: string) {

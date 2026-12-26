@@ -589,3 +589,22 @@ export const RENTER_RULES_SENTENCE =
 
 export const RENT_FROM_EARNINGS_SENTENCE =
   "I agree that PG Ride takes each week's rent for this car, and anything owed when I return it, from my PG Ride earnings before they are paid out, and charges my card only for what my earnings do not cover. I can withdraw this at any time from my Profile.";
+
+// ---------------------------------------------------------------------------
+// An owner withdraws their own car (Work #11392).
+//
+// Until now a submission could only be corrected by submitting the car again,
+// which made a duplicate. Deleting is for a car with no history: one that is
+// off the list and has never been asked for. A car with a rental on record,
+// in any state, keeps its record — the owner takes it off the list instead.
+// ---------------------------------------------------------------------------
+export const OWNER_DELETE_LISTED = "Take the car off the list before you delete it.";
+export function ownerDeleteHasRentals(n: number): string {
+  return `This car has ${n} rental${n === 1 ? "" : "s"} on record, so its record is kept and it cannot be deleted. Take it off the list instead.`;
+}
+/** Why an owner may not delete this car; null when they may. */
+export function ownerCarDeleteProblem(car: { status: string }, rentalsOnRecord: number): string | null {
+  if (car.status === "listed") return OWNER_DELETE_LISTED;
+  if (!(rentalsOnRecord === 0)) return ownerDeleteHasRentals(rentalsOnRecord);
+  return null;
+}

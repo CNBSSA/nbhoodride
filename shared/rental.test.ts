@@ -420,3 +420,24 @@ describe("driver late fee and earnings", () => {
     expect(ownerSplit(130, null)).toEqual({ collected: 130, platformShare: 13, ownerShare: 117 });
   });
 });
+
+describe("an owner deletes their own car (Work #11392)", () => {
+  it("allows a car that is off the list with no rental on record", async () => {
+    const { ownerCarDeleteProblem } = await import("./rental");
+    expect(ownerCarDeleteProblem({ status: "hidden" }, 0)).toBeNull();
+  });
+  it("refuses a listed car, whatever else is true", async () => {
+    const { ownerCarDeleteProblem, OWNER_DELETE_LISTED } = await import("./rental");
+    expect(ownerCarDeleteProblem({ status: "listed" }, 0)).toBe(OWNER_DELETE_LISTED);
+    expect(ownerCarDeleteProblem({ status: "listed" }, 2)).toBe(OWNER_DELETE_LISTED);
+  });
+  it("refuses a car with any rental on record and says how many", async () => {
+    const { ownerCarDeleteProblem } = await import("./rental");
+    expect(ownerCarDeleteProblem({ status: "hidden" }, 1)).toMatch(/^This car has 1 rental on record/);
+    expect(ownerCarDeleteProblem({ status: "hidden" }, 3)).toMatch(/^This car has 3 rentals on record/);
+  });
+  it("fails closed when the count cannot be read", async () => {
+    const { ownerCarDeleteProblem } = await import("./rental");
+    expect(ownerCarDeleteProblem({ status: "hidden" }, Number.NaN)).not.toBeNull();
+  });
+});
