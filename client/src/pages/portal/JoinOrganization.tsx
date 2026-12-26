@@ -13,7 +13,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
-import { queryClient, getCsrfToken } from "@/lib/queryClient";
+import { queryClient } from "@/lib/queryClient";
+import { csrfApiCall } from "@/lib/pageCsrfRequests";
 import { rememberBusinessHome } from "@/lib/businessHome";
 import { BRAND } from "@shared/branding";
 import { signInToAcceptText } from "@shared/invitations";
@@ -25,16 +26,7 @@ interface Invitation {
   signedInAsInvitee?: boolean;
 }
 
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method, credentials: "include",
-    headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.message || `Request failed (${res.status})`);
-  return data as T;
-}
+const call = csrfApiCall;
 
 export default function JoinOrganization({ token }: { token: string }) {
   const [, setLocation] = useLocation();

@@ -6,7 +6,7 @@ import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useToast } from '@/hooks/use-toast';
 import { useLocation, Link } from 'wouter';
-import { getCsrfToken } from '@/lib/queryClient';
+import { postResetPassword } from '@/lib/pageCsrfRequests';
 
 export default function ResetPassword() {
   // The emailed link is /reset-password?token=…; until 2026-09-29 this page
@@ -45,12 +45,7 @@ export default function ResetPassword() {
     setShowSuccess(false);
 
     try {
-      const response = await fetch('/api/auth/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() ?? '' },
-        body: JSON.stringify({ token, newPassword }),
-        credentials: 'include',
-      });
+      const response = await postResetPassword(token, newPassword);
 
       if (!response.ok) {
         const error = await response.json();

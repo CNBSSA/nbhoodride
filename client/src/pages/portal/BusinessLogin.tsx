@@ -11,7 +11,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
-import { queryClient, getCsrfToken } from "@/lib/queryClient";
+import { queryClient } from "@/lib/queryClient";
+import { postEmailLogin } from "@/lib/pageCsrfRequests";
 import { rememberBusinessHome } from "@/lib/businessHome";
 import { safePortalNext } from "@shared/invitations";
 import { BRAND } from "@shared/branding";
@@ -40,12 +41,7 @@ export default function BusinessLogin() {
     e.preventDefault();
     setIsLoading(true);
     try {
-      const response = await fetch("/api/auth/email-login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() ?? "" },
-        body: JSON.stringify({ email, password }),
-        credentials: "include",
-      });
+      const response = await postEmailLogin(email, password);
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
         throw new Error(error?.message || "Sign-in failed");

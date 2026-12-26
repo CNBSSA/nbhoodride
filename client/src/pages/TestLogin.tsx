@@ -6,7 +6,7 @@ import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useToast } from '@/hooks/use-toast';
 import { useLocation } from 'wouter';
-import { getCsrfToken } from '@/lib/queryClient';
+import { postTestLogin } from '@/lib/pageCsrfRequests';
 
 export default function TestLogin() {
   const [email, setEmail] = useState('');
@@ -26,12 +26,7 @@ export default function TestLogin() {
     setIsLoading(true);
 
     try {
-      const response = await fetch('/api/auth/test-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() ?? '' },
-        body: JSON.stringify({ email, password }),
-        credentials: 'include',
-      });
+      const response = await postTestLogin(email, password);
 
       if (!response.ok) {
         const error = await response.json();
