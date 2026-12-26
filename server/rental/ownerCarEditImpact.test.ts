@@ -404,7 +404,7 @@ describe("impact: button registers (shipped-buttons + audit baseline)", () => {
     ]) {
       expect(shipped).toContain(id);
       expect(baseline.known).toContain(id);
-      expect(baseline.unreachable[id]).toMatch(/journey 59/);
+      expect(baseline.unreachable[id]).toMatch(/journey 63/);
     }
   });
   it("list and hide neighbour buttons are registered in shipped-buttons and baseline", () => {
@@ -413,17 +413,17 @@ describe("impact: button registers (shipped-buttons + audit baseline)", () => {
     for (const id of ["button-owner-list-car-*", "button-owner-hide-car-*"]) {
       expect(shipped).toContain(id);
       expect(baseline.known).toContain(id);
-      expect(baseline.unreachable[id]).toMatch(/journey 59/);
+      expect(baseline.unreachable[id]).toMatch(/journey 63/);
     }
   });
-  it("Edit is in the audit register; journey 59 opens the form through the title, not Edit car", () => {
+  it("Edit is in the audit register; journey 63 opens the form through the title, not Edit car", () => {
     const baseline = JSON.parse(read("scripts/e2e/button-audit-baseline.json")) as { unreachable: Record<string, string> };
-    expect(baseline.unreachable["button-owner-edit-car-*"]).toMatch(/journey 59/);
+    expect(baseline.unreachable["button-owner-edit-car-*"]).toMatch(/journey 63/);
     expect(baseline.unreachable["button-owner-edit-car-*"]).not.toMatch(/clicks Edit car/);
     expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/title opens edit/);
-    expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/journey 59/);
-    expect(baseline.unreachable["button-owner-save-car-edit-*"]).toMatch(/journey 59/);
-    expect(baseline.unreachable["button-owner-cancel-edit-*"]).toMatch(/journey 59/);
+    expect(baseline.unreachable["button-owner-open-car-*"]).toMatch(/journey 63/);
+    expect(baseline.unreachable["button-owner-save-car-edit-*"]).toMatch(/journey 63/);
+    expect(baseline.unreachable["button-owner-cancel-edit-*"]).toMatch(/journey 63/);
   });
 });
 

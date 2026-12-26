@@ -62,6 +62,11 @@ export function MyCars() {
     onSuccess: refresh,
     onError: (e: Error) => toast({ title: "Could not change the listing", description: e.message, variant: "destructive" }),
   });
+  const remove = useMutation({
+    mutationFn: async (id: string) => (await apiRequest("DELETE", `/api/rent/my-cars/${id}`)).json(),
+    onSuccess: () => { toast({ title: "Car deleted", description: "It is gone from your cars." }); refresh(); },
+    onError: (e: Error) => toast({ title: "Could not delete your car", description: e.message, variant: "destructive" }),
+  });
   const act = useMutation({
     mutationFn: async ({ id, action, body }: { id: string; action: string; body?: any }) => (await apiRequest("POST", `/api/rent/my-cars/bookings/${id}/${action}`, body ?? {})).json(),
     onSuccess: (b: any) => { toast({ title: "Done", description: b?.paymentError ? `Recorded. ${b.paymentError}` : `The rental is now ${b?.status}.` }); setHandling(null); refresh(); },
@@ -99,6 +104,20 @@ export function MyCars() {
                     {c.status === "listed"
                       ? <Button size="sm" variant="outline" onClick={() => setStatus.mutate({ id: c.id, status: "hidden" })} data-testid={`button-owner-hide-car-${c.id}`}>Take off the list</Button>
                       : <Button size="sm" disabled={c.problems.length > 0 || !data?.payout} onClick={() => setStatus.mutate({ id: c.id, status: "listed" })} data-testid={`button-owner-list-car-${c.id}`}>List for rent</Button>}
+                    {c.status !== "listed" && (
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={remove.isPending}
+                        onClick={() => {
+                          if (!window.confirm(`Delete your ${c.year} ${c.make} ${c.model} (${c.licensePlate})? This cannot be undone.`)) return;
+                          remove.mutate(c.id);
+                        }}
+                        data-testid={`button-owner-delete-car-${c.id}`}
+                      >
+                        Delete car
+                      </Button>
+                    )}
                   </div>
                 </>}
           </CardContent>
