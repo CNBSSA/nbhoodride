@@ -14,6 +14,23 @@ describe("safeInAppPath (Work #11375: /card-setup?return=)", () => {
       "/rent\\..\\..\\attacker.example", "attacker.example", "",
     ]) expect(safeInAppPath(bad), JSON.stringify(bad)).toBe("/");
   });
+  it("refuses a path that only becomes another site once its dot segments are resolved", () => {
+    for (const bad of [
+      "/.//attacker.example", "/foo/..//attacker.example", "/..//attacker.example", "/a/.././/attacker.example",
+      "/././/attacker.example", "/%2e//attacker.example", "/a/%2e%2e//attacker.example", "/.//attacker.example?x=1#y",
+    ]) expect(safeInAppPath(bad), JSON.stringify(bad)).toBe("/");
+  });
+  it("never answers with anything a browser would read as another site", () => {
+    const parts = ["", ".", "..", "a", "%2e", "%2e%2e", "attacker.example", "%2f", "%5c"];
+    for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+      const out = safeInAppPath(`/${a}/${b}/${c}/${d}`);
+      expect(out.startsWith("/") && !out.startsWith("//"), `/${a}/${b}/${c}/${d} -> ${out}`).toBe(true);
+      expect(new URL(out, "https://pgride.example").origin).toBe("https://pgride.example");
+    }
+  });
+  it("still resolves harmless dot segments inside the app", () => {
+    expect(safeInAppPath("/rent/../profile")).toBe("/profile");
+  });
   it("refuses nothing, a non-string and an over-long value", () => {
     expect(safeInAppPath(null)).toBe("/");
     expect(safeInAppPath(undefined)).toBe("/");

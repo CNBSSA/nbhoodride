@@ -18,7 +18,15 @@ export function safeInAppPath(raw: string | null | undefined, fallback = "/"): s
   try {
     const u = new URL(raw, BASE);
     if (u.origin !== BASE) return fallback;
-    return u.pathname + u.search + u.hash;
+    // Dot segments are resolved by the parser: "/.//host" and "/a/..//host"
+    // both come out as "//host", which a browser reads as another site. So
+    // the path is checked again AFTER it is normalised, and so is the whole
+    // answer, and the answer must parse back to this same place.
+    if (!u.pathname.startsWith("/") || u.pathname.startsWith("//")) return fallback;
+    const out = u.pathname + u.search + u.hash;
+    if (!out.startsWith("/") || out.startsWith("//") || out.includes("\\")) return fallback;
+    if (new URL(out, BASE).origin !== BASE) return fallback;
+    return out;
   } catch {
     return fallback;
   }

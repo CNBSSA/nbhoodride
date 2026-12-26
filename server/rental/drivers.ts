@@ -184,6 +184,23 @@ async function plannedReturnFromEarnings(a: DriverCarAssignment): Promise<number
   return splitFromEarnings(owed, bal?.balance).fromEarnings;
 }
 
+/**
+ * The driver's ended assignment that still owes a return or damage charge,
+ * if any: every ended one is looked at, not only the newest, so a debt is
+ * never hidden behind a later car.
+ */
+async function endedAssignmentStillOwing(driverUserId: string) {
+  const rows = await db.select({ a: driverCarAssignments, c: rentalCars }).from(driverCarAssignments)
+    .innerJoin(rentalCars, eq(rentalCars.id, driverCarAssignments.carId))
+    .where(and(eq(driverCarAssignments.driverUserId, driverUserId), eq(driverCarAssignments.status, "ended"), isNull(driverCarAssignments.damageIntentId)))
+    .orderBy(desc(driverCarAssignments.createdAt)).limit(50);
+  for (const row of rows) {
+    const still = driverReturnStillOwed(row.a, await plannedReturnFromEarnings(row.a));
+    if (!still.fullySettled && still.owedTotal > 0) return { ...row, still };
+  }
+  return null;
+}
+
 /** The driver's current (open) assignment with its car, or null.
  *  WO #11375 cure 3/4: also surface a just-ended assignment that still owes a
  *  card remainder (or unpaid return) so Confirm card recovery remains reachable.
@@ -201,17 +218,11 @@ export async function myFleetCar(driverUserId: string) {
       car: { ...driverCarView(row.c), licensePlate: row.a.status === "active" ? row.c.licensePlate : undefined },
     };
   }
-  const [ended] = await db.select({ a: driverCarAssignments, c: rentalCars }).from(driverCarAssignments)
-    .innerJoin(rentalCars, eq(rentalCars.id, driverCarAssignments.carId))
-    .where(and(eq(driverCarAssignments.driverUserId, driverUserId), eq(driverCarAssignments.status, "ended")))
-    .orderBy(desc(driverCarAssignments.createdAt)).limit(1);
-  if (!ended) return null;
-  const planned = await plannedReturnFromEarnings(ended.a);
-  const still = driverReturnStillOwed(ended.a, planned);
   // Surface only when a card remainder (or unpaid take) remains — not when
   // earnings already settled the full owed amount with no damageIntentId.
-  if (still.fullySettled) return null;
-  if (!(still.owedTotal > 0) || !!ended.a.damageIntentId) return null;
+  const ended = await endedAssignmentStillOwing(driverUserId);
+  if (!ended) return null;
+  const still = ended.still;
   return {
     ...driverAssignmentView(ended.a),
     car: { ...driverCarView(ended.c) },
@@ -238,6 +249,14 @@ export async function requestFleetCar(driverUserId: string, body: any, now: Date
   const [open] = await db.select({ id: driverCarAssignments.id }).from(driverCarAssignments)
     .where(and(eq(driverCarAssignments.driverUserId, driverUserId), inArray(driverCarAssignments.status, [...ASSIGNMENT_OPEN]))).limit(1);
   if (open) throw new RentalError("You already have a PG Ride car, or a request for one. Cancel it first to ask for another.", 409);
+  // A return or damage charge still owed on a car already handed back is
+  // settled first. Without this a new request hid the car that owes from the
+  // driver's own screen, and "Confirm card" then confirmed the new request
+  // instead of the debt, leaving it with no way to be paid (Work #11375).
+  const owing = await endedAssignmentStillOwing(driverUserId);
+  if (owing) {
+    throw new RentalError(`You still owe ${money(owing.still.owedTotal)} on the PG Ride car you returned. Confirm your card for it on this screen first; once it is paid you can ask for another car.`, 409);
+  }
   const car = await offeredCar(clean(body?.carId, 64), now);
   const q = quoteDriverAssignment(car, body?.startsAt, body?.weeks, now);
   if (!q.ok) throw new RentalError(q.error);
@@ -857,12 +876,16 @@ export async function refreshDriverRentConsent(
   body: any,
   now: Date = new Date(),
 ): Promise<DriverCarAssignment> {
-  const [a] = await db.select().from(driverCarAssignments)
+  // The same assignment the driver's screen shows (myFleetCar): an open one
+  // first, else the ended one that still owes — never "the newest row", which
+  // could be a different assignment from the one whose figures were confirmed.
+  const [openRow] = await db.select().from(driverCarAssignments)
     .where(and(
       eq(driverCarAssignments.driverUserId, driverUserId),
-      inArray(driverCarAssignments.status, [...DRIVER_CONSENT_REFRESH_STATUSES]),
+      inArray(driverCarAssignments.status, [...ASSIGNMENT_OPEN]),
     ))
     .orderBy(desc(driverCarAssignments.createdAt)).limit(1);
+  const a = openRow ?? (await endedAssignmentStillOwing(driverUserId))?.a;
   if (!a) throw new RentalError("There is no PG Ride car assignment to update consent for.", 409);
   const charged = await chargedDriverCardIdentity(driverUserId, now);
   let paymentConsent;
