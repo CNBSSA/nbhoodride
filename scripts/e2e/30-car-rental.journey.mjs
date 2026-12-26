@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, rentalPaymentConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * Car rental, phase 1 (PG Ride Car Rental Master Plan): PG Ride lists its own
@@ -11,11 +11,19 @@ import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, 
  * a return that is recorded and priced whatever the card does, and the
  * sweep taking a car off the list the hour its insurance lapses.
  *
- * Stripe is a fake key here, so no charge can succeed: the journey proves
- * that failures are safe and said out loud; the arithmetic is unit-tested in
+ * WO #11375 cure 2: Stripe is a proper loopback stub that lists the saved
+ * card (so request can fail closed honestly) and declines charges (so
+ * collection still refuses hand-over). Arithmetic is unit-tested in
  * shared/rental.test.ts.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_rent", chargeMode: "decline" });
+  const server = await startServer({
+    STRIPE_API_BASE_FOR_TESTS: stub.url,
+    RENTAL_ENABLED: "true",
+    VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake",
+  });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const rider = new Session(base); await rider.login(FIXTURES.rider.email);
   const other = new Session(base); await other.login(FIXTURES.driver.email);
@@ -83,11 +91,19 @@ export async function run({ base, db, server }) {
     check("a renter may see a listed car's photo", photoSeen.status === 200, `${photoSeen.status}`);
     // A returning renter's licence photo is on file (rental_renters) and is reused;
     // a first-time renter without one is refused (journey 34).
-    const onFile = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
+    const noConsent = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
+    check("a request without payment consent is refused", noConsent.status === 400 && /Confirm the rental charge/.test(noConsent.json?.message ?? ""), JSON.stringify(noConsent.json));
+    const badConsent = await rider.req("POST", "/api/rent/bookings", {
+      carId, startsAt: from, endsAt: to, licenceNumber: "M123456789",
+      paymentConsent: rentalPaymentConsent({ rentalTotal: 1, deposit: 150, youngRenterFee: 0 }),
+    });
+    check("tampered consent amounts are refused to the cent", badConsent.status === 400 && /135\.00/.test(badConsent.json?.message ?? ""), JSON.stringify(badConsent.json));
+    const onFile = await rentBookWithConsent(rider, { carId, startsAt: from, endsAt: to, licenceNumber: "M123456789" });
     check("a returning renter's licence photo on file is used", onFile.status === 200 && /^\/api\/objects\/db-upload\//.test(onFile.json?.licenceImageUrl ?? ""), JSON.stringify(onFile.json?.message ?? onFile.json?.licenceImageUrl));
+    check("and the request consent is recorded on the booking", onFile.json?.paymentConsent?.rentalTotal === 135 && onFile.json?.paymentConsent?.deposit === 150, JSON.stringify(onFile.json?.paymentConsent));
     await rider.req("POST", `/api/rent/bookings/${onFile.json?.id}/cancel`);
     const licence = await upload(rider);
-    const asked = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: from, endsAt: to, licenceNumber: "m123456789", licenceImageUrl: licence, rentalTotal: 1 });
+    const asked = await rentBookWithConsent(rider, { carId, startsAt: from, endsAt: to, licenceNumber: "m123456789", licenceImageUrl: licence, rentalTotal: 1 });
     check("a request with a licence is taken, priced by the server, and charges nothing", asked.status === 200 && asked.json?.status === "requested" && asked.json?.rentalTotal === "135.00" && asked.json?.paymentStatus === "none" && asked.json?.licenceNumber === "M123456789", JSON.stringify(asked.json?.message ?? { s: asked.json?.status, t: asked.json?.rentalTotal }));
     check("and the renter is never shown payment ids", asked.json && !("chargeIntentId" in asked.json) && !("depositIntentId" in asked.json));
     const bookingId = asked.json?.id;
@@ -95,7 +111,7 @@ export async function run({ base, db, server }) {
 
     section("Only one rental holds a car for any hour");
     const otherLicence = await upload(other);
-    const clash = await other.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(4), endsAt: inDays(5), licenceNumber: "D987654321", licenceImageUrl: otherLicence });
+    const clash = await rentBookWithConsent(other, { carId, startsAt: inDays(4), endsAt: inDays(5), licenceNumber: "D987654321", licenceImageUrl: otherLicence });
     check("a second person may ask for overlapping days while the first is only a request", clash.status === 200 && clash.json?.status === "requested", JSON.stringify(clash.json?.message ?? clash.json?.status));
     // The second renter's driving record is checked first (journey 34 walks that step).
     await admin.req("POST", `/api/admin/rental/renters/${FIXTURES.driver.id}/record`, { result: "cleared" });
@@ -138,7 +154,7 @@ export async function run({ base, db, server }) {
 
     section("One car is out on one rental at a time");
     const nextLicence = licence;
-    const next = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(8), endsAt: inDays(9), licenceNumber: "M123456789", licenceImageUrl: nextLicence });
+    const next = await rentBookWithConsent(rider, { carId, startsAt: inDays(8), endsAt: inDays(9), licenceNumber: "M123456789", licenceImageUrl: nextLicence });
     check("the next rental is requested and confirmed", next.status === 200 && (await admin.req("POST", `/api/admin/rental/bookings/${next.json?.id}/confirm`)).status === 200, JSON.stringify(next.json?.message ?? next.json?.status));
     await db.query("UPDATE rental_bookings SET status='collected', collect_odometer=9000 WHERE id=$1", [bookingId]);
     const early = await admin.req("POST", `/api/admin/rental/bookings/${next.json?.id}/collect`, { odometer: 10000, photos: handPhotos });
@@ -167,7 +183,7 @@ export async function run({ base, db, server }) {
     check("the renter sees the damage and what it cost", seenBack?.damageNote === "Scratch on rear bumper" && seenBack?.settlement?.extrasTotal === 166);
 
     section("Cancelling before collection is free");
-    const second = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(20), endsAt: inDays(21), licenceNumber: "M123456789", licenceImageUrl: licence });
+    const second = await rentBookWithConsent(rider, { carId, startsAt: inDays(20), endsAt: inDays(21), licenceNumber: "M123456789", licenceImageUrl: licence });
     const cancelled = await rider.req("POST", `/api/rent/bookings/${second.json?.id}/cancel`, { reason: "Plans changed" });
     check("the renter cancels a request and nothing was charged", cancelled.status === 200 && cancelled.json?.status === "cancelled" && cancelled.json?.paymentStatus === "none", JSON.stringify(cancelled.json?.message ?? cancelled.json?.status));
     check("a returned rental cannot be cancelled", (await rider.req("POST", `/api/rent/bookings/${bookingId}/cancel`)).status === 409);
@@ -182,6 +198,8 @@ export async function run({ base, db, server }) {
     check("nor can they request it", (await rider.req("POST", "/api/rent/quote", { carId, startsAt: inDays(30), endsAt: inDays(31) })).status === 404);
     check("ops are told which car and why", await logShows(/Rental car taken off the list[\s\S]*Insurance/));
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("DELETE FROM rental_cars WHERE id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("UPDATE users SET stripe_customer_id=$2, stripe_payment_method_id=$3 WHERE id=$1", [FIXTURES.rider.id, cardBefore?.stripe_customer_id ?? null, cardBefore?.stripe_payment_method_id ?? null]).catch(() => {});

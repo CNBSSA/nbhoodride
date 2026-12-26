@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, tinyPdf, rentBookWithConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * Private owners list their own cars (Car Rental Master Plan, phase 2;
@@ -12,7 +12,10 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng, tinyPdf } from "
  * the Friday payday pays them. A private car is never offered to drivers,
  * and changing what the car is sends it back to be checked.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_own", chargeMode: "decline" });
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const renter = new Session(base); await renter.login(FIXTURES.rider.email);
   const owner = new Session(base); await owner.csrf();
@@ -79,7 +82,7 @@ export async function run({ base, db, server }) {
     check("the renter sees it as a private owner's car at the owner's price", found?.ownerKind === "private" && found?.dailyPrice === "65.00", JSON.stringify(found));
     check("a driver asking for a PG Ride car is never offered it", !((await stranger.req("GET", "/api/driver/fleet-cars")).json?.cars ?? []).some((c) => c.id === carId));
     const licence = await upload(renter);
-    const asked = await renter.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(3), endsAt: inDays(5), licenceNumber: "M123456789", licenceImageUrl: licence });
+    const asked = await rentBookWithConsent(renter, { carId, startsAt: inDays(3), endsAt: inDays(5), licenceNumber: "M123456789", licenceImageUrl: licence });
     check("the renter asks for it for 2 days", asked.status === 200 && asked.json?.rentalTotal === "130.00", JSON.stringify(asked.json?.message ?? asked.json?.rentalTotal));
     const bId = asked.json?.id;
     check("PG Ride's page says the owner accepts it", await logShows(/Car rental requested[\s\S]*owner accepts or declines in My cars/));
@@ -88,9 +91,14 @@ export async function run({ base, db, server }) {
     const theirs = await owner.req("GET", "/api/rent/my-cars/bookings");
     const row = (theirs.json ?? []).find((b) => b.id === bId);
     check("the owner sees the request with the renter's first name and licence, and no payment ids", row?.renter?.firstName && row?.licenceNumber === "M123456789" && !("chargeIntentId" in (row ?? {})), JSON.stringify(row && Object.keys(row)));
+    const { rows: [stored] } = await db.query("SELECT payment_consent FROM rental_bookings WHERE id=$1", [bId]);
+    check("the renter's consent is stored with the card it names", typeof stored?.payment_consent?.paymentMethodId === "string" && stored.payment_consent.paymentMethodId.startsWith("pm_"), JSON.stringify(stored?.payment_consent));
+    check("the owner's list shows the consent without the renter's card id", row?.paymentConsent?.kind === "rental_request" && !("paymentMethodId" in (row?.paymentConsent ?? {})) && !JSON.stringify(row ?? {}).includes("pm_"), JSON.stringify(row?.paymentConsent));
     check("and may open the renter's licence photo", (await owner.req("GET", licence)).status === 200);
     check("someone else cannot accept it", (await stranger.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`)).status === 404);
-    check("the owner accepts it", (await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`)).json?.status === "confirmed");
+    const accepted = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/confirm`);
+    check("the owner accepts it", accepted.json?.status === "confirmed");
+    check("the answer to the owner's accept carries no card id and no payment ids", !JSON.stringify(accepted.json ?? {}).includes("pm_") && !("chargeIntentId" in (accepted.json ?? {})) && !("depositIntentId" in (accepted.json ?? {})), JSON.stringify(accepted.json?.paymentConsent));
     const handPhotos = [await upload(owner), await upload(owner), await upload(owner), await upload(owner)];
     const hand = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/collect`, { odometer: 30000, photos: handPhotos });
     check("the owner's hand-over charges the renter first; when that fails, the car stays", hand.status === 402, `${hand.status} ${hand.json?.message}`);
@@ -101,6 +109,7 @@ export async function run({ base, db, server }) {
     check("while the car is out, the owner cannot change what it is", midRental.status === 409 && /out on a rental/.test(midRental.json?.message ?? ""), `${midRental.status} ${midRental.json?.message}`);
     const returned = await owner.req("POST", `/api/rent/my-cars/bookings/${bId}/return`, { odometer: 30120, photos: handPhotos });
     check("the owner takes it back on time and the rental closes", returned.status === 200 && returned.json?.status === "closed", JSON.stringify(returned.json?.message ?? returned.json?.status));
+    check("the answer to the owner's take-back carries no payment ids either", !("chargeIntentId" in (returned.json ?? {})) && !("depositIntentId" in (returned.json ?? {})) && !("beyondDepositIntentId" in (returned.json ?? {})) && !/pi_e2e_own|pm_/.test(JSON.stringify(returned.json ?? {})), Object.keys(returned.json ?? {}).filter((k) => /intent/i.test(k)).join(","));
 
     section("The owner is credited 90% of what the rental collected, once");
     const { rows: [shares] } = await db.query("SELECT owner_share, platform_share, owner_credited_at FROM rental_bookings WHERE id=$1", [bId]);
@@ -127,6 +136,8 @@ export async function run({ base, db, server }) {
     const { rows: [after] } = await db.query("SELECT virtual_card_balance FROM users WHERE id=$1", [user.id]);
     check("a payout request for the car earnings is raised; the $40 refund stays in the balance", req?.amount === "117.00" && Number(after.virtual_card_balance) === 40, JSON.stringify({ req, bal: after.virtual_card_balance }));
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM payout_requests WHERE driver_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM wallet_transactions WHERE user_id = ANY($1::varchar[])", [ids]).catch(() => {});
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});

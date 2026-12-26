@@ -18,6 +18,14 @@ import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { VEHICLE_TYPES, VEHICLE_TYPE_LABELS } from "@shared/vehicleTypes";
 import { money, MIN_PHOTOS } from "@shared/rental";
+import {
+  collectionConfirmText,
+  deskCollectionRecordCaption,
+  describeDepositSettlement,
+  paymentRecoveryMessage,
+  renterConsentCaption,
+  type StoredPaymentConsent,
+} from "@shared/rentalPaymentConsent";
 
 interface AdminCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string; licensePlate: string; vin: string | null;
@@ -42,6 +50,10 @@ interface AdminBooking {
   id: string; status: string; startsAt: string; endsAt: string; days: number; rentalTotal: string; deposit: string; licenceNumber: string; licenceImageUrl: string;
   youngRenterFee?: string;
   paymentStatus: string; paymentError: string | null; settlement: Record<string, number> | null; collectOdometer: number | null;
+  /** Renter request consent — absent on legacy bookings. */
+  paymentConsent?: StoredPaymentConsent | null;
+  /** Desk collection record — never labelled as renter consent. */
+  collectionConsent?: StoredPaymentConsent | null;
   car: { make: string; model: string; year: number; licensePlate: string };
 }
 
@@ -334,8 +346,32 @@ function RentalBookings() {
           <div key={b.id} className="border rounded-md p-3 space-y-1" data-testid={`row-rental-${b.id}`}>
             <div className="flex justify-between"><p className="font-medium">{b.car.year} {b.car.make} {b.car.model} · {b.car.licensePlate}</p><Badge variant="secondary">{b.status}</Badge></div>
             <p className="text-xs text-muted-foreground">{when(b.startsAt)} → {when(b.endsAt)} · {money(b.rentalTotal)}{Number(b.youngRenterFee ?? 0) > 0 ? ` (incl. young-renter fee ${money(b.youngRenterFee)})` : ""} · deposit {money(b.deposit)} · licence {b.licenceNumber} (<a className="underline" href={b.licenceImageUrl} target="_blank" rel="noreferrer">photo</a>)</p>
-            {b.paymentError && <p className="text-xs text-destructive">{b.paymentError}</p>}
-            {b.settlement && <p className="text-xs text-muted-foreground">Driven {b.settlement.milesDriven} mi · extras {money(b.settlement.extrasTotal)} · from deposit {money(b.settlement.fromDeposit)} · beyond {money(b.settlement.beyondDeposit)}</p>}
+            {b.paymentError && (
+              <div className="space-y-0.5" data-testid={`admin-rental-payment-recovery-${b.id}`}>
+                <p className="text-xs text-destructive" data-testid={`text-admin-rental-payment-error-${b.id}`}>{b.paymentError}</p>
+                <p className="text-xs text-muted-foreground">{paymentRecoveryMessage(b.paymentStatus, b.paymentError) ?? "Ask the renter to update their card in Profile, then retry. The car is not handed over until charge and deposit hold succeed."}</p>
+              </div>
+            )}
+            {renterConsentCaption(b.paymentConsent) && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-renter-consent-${b.id}`}>{renterConsentCaption(b.paymentConsent)}</p>
+            )}
+            {deskCollectionRecordCaption(b.collectionConsent) && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-desk-collection-${b.id}`}>{deskCollectionRecordCaption(b.collectionConsent)}</p>
+            )}
+            {!b.paymentConsent && b.collectionConsent && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-legacy-no-renter-consent-${b.id}`}>Legacy booking: no renter payment consent on file — desk collection record only.</p>
+            )}
+            {b.settlement && (
+              <p className="text-xs text-muted-foreground" data-testid={`text-admin-rental-settlement-${b.id}`}>
+                Driven {b.settlement.milesDriven} mi · {describeDepositSettlement({
+                  deposit: b.deposit,
+                  fromDeposit: b.settlement.fromDeposit,
+                  depositReleased: b.settlement.depositReleased,
+                  beyondDeposit: b.settlement.beyondDeposit,
+                  extrasTotal: b.settlement.extrasTotal,
+                }).summary}
+              </p>
+            )}
             <div className="flex flex-wrap gap-2 pt-1">
               {b.status === "requested" && <>
                 <Button size="sm" onClick={() => act.mutate({ id: b.id, action: "confirm" })} data-testid={`button-confirm-rental-${b.id}`}>Confirm</Button>
@@ -349,7 +385,16 @@ function RentalBookings() {
               {b.status === "collected" && <Button size="sm" onClick={() => setHandling({ id: b.id, kind: "return" })} data-testid={`button-takeback-rental-${b.id}`}>Take back</Button>}
               {b.status === "returned" && <Button size="sm" variant="outline" onClick={() => act.mutate({ id: b.id, action: "settle" })} data-testid={`button-settle-rental-${b.id}`}>Retry settlement</Button>}
             </div>
-            {handling?.id === b.id && <Handover kind={handling.kind} pending={act.isPending} onSubmit={(body) => act.mutate({ id: b.id, action: handling.kind, body })} />}
+            {handling?.id === b.id && (
+              <Handover
+                kind={handling.kind}
+                pending={act.isPending}
+                onSubmit={(body) => act.mutate({ id: b.id, action: handling.kind, body })}
+                label={handling.kind === "collect"
+                  ? collectionConfirmText(b)
+                  : "Take the car back and settle the deposit (capture evidenced extras from the hold; release the rest — not a refund)"}
+              />
+            )}
           </div>
         ))}
       </CardContent>

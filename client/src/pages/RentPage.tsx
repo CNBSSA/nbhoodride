@@ -3,8 +3,13 @@
  * Reached from "Rent a car" in the rider home's More options and on Profile;
  * shown only while RENTAL_ENABLED is on. Prices, availability and every rule
  * come from the server (shared/rental.ts); this page only asks and shows.
+ *
+ * WO #11375: shows the saved Stripe card (masked), records consent for the
+ * exact rental charge and deposit hold before request, and surfaces payment
+ * errors with recovery in My rentals. Deposit settlement uses release /
+ * partial-capture wording — not "refund" for an uncaptured hold.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Loader2 } from "lucide-react";
@@ -14,12 +19,25 @@ import { Input } from "@/components/ui/input";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { MyCars } from "@/components/rental/MyCars";
 import { RentalCarPhotoGallery } from "@/components/rental/RentalCarPhotoGallery";
+import { RentalSavedCardPanel, cardSetupReturnHref, useRentalSavedCard } from "@/components/rental/RentalSavedCardPanel";
 import { apiRequest } from "@/lib/queryClient";
+import { clearRentRequestDraft, loadRentRequestDraft, saveRentRequestDraft } from "@/lib/rentalFormDraft";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags, useStripeConfig } from "@/hooks/useStripeConfig";
 import { BRAND } from "@shared/branding";
 import { RENTAL_STATUS_WORDS, RENTAL_TERMS_SENTENCE, money, type RentalBookingStatus } from "@shared/rental";
+import {
+  buildRequestConsent,
+  buildSettlementRecoveryConsent,
+  confirmCardButtonLabel,
+  needsFreshPaymentConsent,
+  paymentRecoveryMessage,
+  requestConsentText,
+  renterSettlementLine,
+  settlementRecoveryConsentText,
+  settlementStillOwed,
+} from "@shared/rentalPaymentConsent";
 
 interface PublicCar {
   id: string; make: string; model: string; year: number; color: string; seats: number; vehicleType: string;
@@ -28,6 +46,7 @@ interface PublicCar {
 }
 interface MyRental {
   id: string; status: RentalBookingStatus; startsAt: string; endsAt: string; days: number; rentalTotal: string; deposit: string;
+  youngRenterFee?: string | number;
   paymentStatus: string; paymentError: string | null; settlement: Record<string, number> | null; damageNote: string | null; car: PublicCar;
 }
 
@@ -54,15 +73,28 @@ function RentSignInPrompt({ action }: { action: "rent" | "list" }) {
   );
 }
 
+function rentReturnPath(from: string, to: string, tab: "find" | "mine" | "cars" = "find", carId?: string): string {
+  const q = new URLSearchParams();
+  if (from) q.set("from", from);
+  if (to) q.set("to", to);
+  if (tab !== "find") q.set("tab", tab);
+  // Car id is not personal data — keeps the request form open after card-setup.
+  if (carId) q.set("car", carId);
+  const qs = q.toString();
+  return qs ? `/rent?${qs}` : "/rent";
+}
+
 export default function RentPage() {
   const [, setLocation] = useLocation();
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const { rentalEnabled } = useFeatureFlags();
   const { isLoading: flagsLoading } = useStripeConfig();
-  const [tab, setTab] = useState<"find" | "mine" | "cars">("find");
+  const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const start = new Date(Date.now() + 26 * 3600_000); start.setMinutes(0, 0, 0);
-  const [from, setFrom] = useState(localInput(start));
-  const [to, setTo] = useState(localInput(new Date(start.getTime() + 2 * 86400_000)));
+  const initialTab = (params.get("tab") === "mine" || params.get("tab") === "cars") ? params.get("tab") as "mine" | "cars" : "find";
+  const [tab, setTab] = useState<"find" | "mine" | "cars">(initialTab);
+  const [from, setFrom] = useState(params.get("from") || localInput(start));
+  const [to, setTo] = useState(params.get("to") || localInput(new Date(start.getTime() + 2 * 86400_000)));
 
   if (flagsLoading || authLoading) {
     return <div className="min-h-screen bg-background p-4" data-testid="rent-page-loading"><Loader2 className="w-5 h-5 animate-spin text-muted-foreground" /></div>;
@@ -101,7 +133,8 @@ function FindCars({ from, to, setFrom, setTo, signedIn, onBooked }: { from: stri
     queryKey: [`/api/rent/cars?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`],
     enabled: !!fromIso && !!toIso,
   });
-  const [open, setOpen] = useState<string | null>(null);
+  const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const [open, setOpen] = useState<string | null>(params.get("car"));
   return (
     <div className="px-4 pt-4 space-y-4">
       <div className="grid grid-cols-2 gap-2">
@@ -157,11 +190,14 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
   const queryClient = useQueryClient();
   const { data: me } = useQuery<{ renter: RenterOnFile | null; rules: string }>({ queryKey: ["/api/rent/me"] });
   const onFile = me?.renter ?? null;
-  const [licenceNumber, setLicenceNumber] = useState("");
-  const [licenceImageUrl, setLicenceImageUrl] = useState("");
-  const [dateOfBirth, setDateOfBirth] = useState("");
-  const [licenceIssuedOn, setLicenceIssuedOn] = useState("");
-  const [licenceExpiresOn, setLicenceExpiresOn] = useState("");
+  const { card, gate } = useRentalSavedCard();
+  const draft = loadRentRequestDraft(car.id);
+  const [licenceNumber, setLicenceNumber] = useState(draft?.licenceNumber ?? "");
+  const [licenceImageUrl, setLicenceImageUrl] = useState(draft?.licenceImageUrl ?? "");
+  const [dateOfBirth, setDateOfBirth] = useState(draft?.dateOfBirth ?? "");
+  const [licenceIssuedOn, setLicenceIssuedOn] = useState(draft?.licenceIssuedOn ?? "");
+  const [licenceExpiresOn, setLicenceExpiresOn] = useState(draft?.licenceExpiresOn ?? "");
+  const [consentAccepted, setConsentAccepted] = useState(false);
   // What is typed wins; what is on file fills the rest.
   const facts = {
     licenceNumber: licenceNumber || onFile?.licenceNumber || "",
@@ -176,9 +212,35 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
     queryFn: async () => (await apiRequest("POST", "/api/rent/quote", { carId: car.id, startsAt, endsAt, ...(dobForQuote ? { dateOfBirth: dobForQuote } : {}) })).json(),
     retry: false,
   });
+  // Consent resets when quote/dates/DOB/car/card change — never reuse a stale tick.
+  useEffect(() => {
+    setConsentAccepted(false);
+  }, [car.id, startsAt, endsAt, dobForQuote, q?.quote?.rentalTotal, q?.quote?.deposit, q?.quote?.youngRenterFee, card?.id, card?.last4]);
+  // Persist typed facts (not consent) so card-setup return keeps the form intact.
+  useEffect(() => {
+    saveRentRequestDraft({
+      carId: car.id,
+      licenceNumber,
+      licenceImageUrl,
+      dateOfBirth,
+      licenceIssuedOn,
+      licenceExpiresOn,
+    });
+  }, [car.id, licenceNumber, licenceImageUrl, dateOfBirth, licenceIssuedOn, licenceExpiresOn]);
+  const returnTo = rentReturnPath(
+    startsAt ? localInput(new Date(startsAt)) : "",
+    endsAt ? localInput(new Date(endsAt)) : "",
+    "find",
+    car.id,
+  );
   const request = useMutation({
-    mutationFn: async () => (await apiRequest("POST", "/api/rent/bookings", { carId: car.id, startsAt, endsAt, ...facts })).json(),
+    mutationFn: async () => {
+      if (!q?.quote) throw new Error("Refresh the quote and try again.");
+      const paymentConsent = buildRequestConsent(q.quote, card);
+      return (await apiRequest("POST", "/api/rent/bookings", { carId: car.id, startsAt, endsAt, ...facts, paymentConsent })).json();
+    },
     onSuccess: () => {
+      clearRentRequestDraft();
       toast({ title: "Rental requested", description: "PG Ride confirms it shortly. Nothing is charged until you collect the car." });
       queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] });
       queryClient.invalidateQueries({ queryKey: ["/api/rent/me"] });
@@ -188,11 +250,23 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
   });
   if (error) return <p className="text-sm text-destructive" data-testid="text-rent-quote-error">{(error as Error).message}</p>;
   if (!q) return <Loader2 className="w-4 h-4 animate-spin" />;
+  const consentLabel = requestConsentText(q.quote);
+  const canRequest = q.available
+    && gate === "ready"
+    && consentAccepted
+    && !!facts.licenceNumber
+    && !!facts.licenceImageUrl
+    && !!facts.dateOfBirth
+    && !!facts.licenceIssuedOn
+    && !!facts.licenceExpiresOn
+    && !(onFile?.recordStatus === "refused" && !licenceNumber)
+    && !request.isPending;
   return (
     <div className="space-y-3 border-t pt-3" data-testid="rent-request-form">
       <p className="text-sm" data-testid="text-rent-quote">{q.quote.days} day{q.quote.days === 1 ? "" : "s"}: <strong>{money(q.quote.rentalTotal)}</strong>, charged at collection{q.quote.youngRenterFee > 0 ? `, including the young-renter fee of ${money(q.quote.youngRenterFee)}` : ""}. Deposit {money(q.quote.deposit)} held, released on return.{q.quote.milesAllowed > 0 ? ` ${q.quote.milesAllowed} miles included.` : ""}</p>
       {!q.ageKnown && <p className="text-xs text-muted-foreground" data-testid="text-rent-age-unknown">Under 25, a young-renter fee of $25 a day is added once you enter your date of birth.</p>}
       {!q.available && <p className="text-sm text-destructive">This car is already booked for some of those days.</p>}
+      <RentalSavedCardPanel returnTo={returnTo} role="renter" />
       {me?.rules && <p className="text-xs text-muted-foreground" data-testid="text-rent-rules">{me.rules}</p>}
       {onFile && (
         <p className={`text-xs ${onFile.recordStatus === "refused" ? "text-destructive" : "text-muted-foreground"}`} data-testid="text-rent-record">
@@ -214,7 +288,17 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
       <ObjectUploader maxNumberOfFiles={1} onGetUploadParameters={uploadTarget} onComplete={(r) => { const u = r.successful[0]?.uploadURL; if (u) setLicenceImageUrl(new URL(u, window.location.origin).pathname); }} buttonClassName="w-full border rounded-md py-2 text-sm">
         <span data-testid="button-rent-upload-licence">{licenceImageUrl ? "Licence photo added ✓" : onFile?.licenceImageUrl ? "Licence photo on file ✓ (tap to replace)" : "Add a photo of your licence"}</span>
       </ObjectUploader>
-      <Button className="w-full" disabled={!q.available || !facts.licenceNumber || !facts.licenceImageUrl || !facts.dateOfBirth || !facts.licenceIssuedOn || !facts.licenceExpiresOn || (onFile?.recordStatus === "refused" && !licenceNumber) || request.isPending} onClick={() => request.mutate()} data-testid="button-request-rental">
+      <label className="flex items-start gap-2 text-xs" data-testid="label-rent-payment-consent">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={consentAccepted}
+          onChange={(e) => setConsentAccepted(e.target.checked)}
+          data-testid="checkbox-rent-payment-consent"
+        />
+        <span data-testid="text-rent-payment-consent">{consentLabel}</span>
+      </label>
+      <Button className="w-full" disabled={!canRequest} onClick={() => request.mutate()} data-testid="button-request-rental">
         {request.isPending ? "Requesting…" : "Request this rental"}
       </Button>
     </div>
@@ -224,34 +308,98 @@ function RequestForm({ car, startsAt, endsAt, onDone }: { car: PublicCar; starts
 function MyRentals() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { card } = useRentalSavedCard();
   const { data: rentals, isLoading } = useQuery<MyRental[]>({ queryKey: ["/api/rent/bookings"] });
   const cancel = useMutation({
     mutationFn: async (id: string) => (await apiRequest("POST", `/api/rent/bookings/${id}/cancel`, {})).json(),
     onSuccess: () => { toast({ title: "Rental cancelled", description: "Nothing was charged." }); queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] }); },
     onError: (e: Error) => toast({ title: "Could not cancel", description: e.message, variant: "destructive" }),
   });
+  const confirmCard = useMutation({
+    mutationFn: async (r: MyRental) => {
+      // Cure 4: returned settlement consents to exact extras still owed; otherwise rental/deposit.
+      const paymentConsent = r.status === "returned" && r.settlement
+        ? buildSettlementRecoveryConsent(settlementStillOwed(r.settlement, r.deposit), card)
+        : buildRequestConsent(
+          { rentalTotal: r.rentalTotal, deposit: r.deposit, youngRenterFee: r.youngRenterFee ?? 0 },
+          card,
+        );
+      return (await apiRequest("POST", `/api/rent/bookings/${r.id}/payment-consent`, { paymentConsent })).json();
+    },
+    onSuccess: () => {
+      toast({ title: "Card confirmed", description: "PG Ride can collect or settle using the card you just confirmed." });
+      queryClient.invalidateQueries({ queryKey: ["/api/rent/bookings"] });
+    },
+    onError: (e: Error) => toast({ title: "Could not confirm card", description: e.message, variant: "destructive" }),
+  });
   if (isLoading) return <div className="p-4"><Loader2 className="w-5 h-5 animate-spin" /></div>;
   if (!rentals?.length) return <p className="p-4 text-sm text-muted-foreground" data-testid="text-no-rentals">No rentals yet.</p>;
+  const recoveryHref = cardSetupReturnHref(rentReturnPath("", "", "mine"));
   return (
     <div className="px-4 pt-4 space-y-3">
-      {rentals.map((r) => (
-        <Card key={r.id} data-testid={`card-my-rental-${r.id}`}>
-          <CardContent className="p-4 space-y-1">
-            <p className="font-semibold">{r.car.year} {r.car.make} {r.car.model}</p>
-            <p className="text-xs text-muted-foreground">{when(r.startsAt)} → {when(r.endsAt)} · {r.days} day{r.days === 1 ? "" : "s"} · {money(r.rentalTotal)}</p>
-            <p className="text-sm" data-testid={`text-rental-status-${r.id}`}>{RENTAL_STATUS_WORDS[r.status] ?? r.status}</p>
-            {r.status === "collected" && new Date(r.endsAt).getTime() < Date.now() && (
-              <p className="text-xs text-destructive" data-testid={`text-rental-overdue-${r.id}`}>This car was due back at {when(r.endsAt)}. Every hour late is charged, and the car may be stopped remotely. Bring it back now.</p>
-            )}
-            {r.settlement && (r.status === "closed" || r.status === "returned") && (
-              <p className="text-xs text-muted-foreground">Extras {money(r.settlement.extrasTotal)} · deposit released {money(r.settlement.depositReleased)}{r.damageNote ? ` · damage: ${r.damageNote}` : ""}</p>
-            )}
-            {(r.status === "requested" || r.status === "confirmed") && (
-              <Button variant="outline" size="sm" disabled={cancel.isPending} onClick={() => cancel.mutate(r.id)} data-testid={`button-cancel-rental-${r.id}`}>Cancel (free)</Button>
-            )}
-          </CardContent>
-        </Card>
-      ))}
+      {rentals.map((r) => {
+        const recovery = paymentRecoveryMessage(r.paymentStatus, r.paymentError);
+        const settleLine = (r.status === "closed" || r.status === "returned")
+          ? renterSettlementLine(r.settlement, r.deposit)
+          : "";
+        // WO #11375 cure 3/4: Confirm card also on returned rentals still settling
+        // (beyond-deposit / failed settlement) — not only before collection.
+        const canConfirmCard = (r.status === "requested" || r.status === "confirmed" || r.status === "returned")
+          && needsFreshPaymentConsent(r.paymentError);
+        const settleOwed = r.status === "returned" && r.settlement
+          ? settlementStillOwed(r.settlement, r.deposit)
+          : null;
+        const confirmAmount = settleOwed
+          ? settleOwed.beyondDeposit
+          : Number(r.rentalTotal) || 0;
+        const confirmLabel = confirmCardButtonLabel(card, confirmAmount);
+        return (
+          <Card key={r.id} data-testid={`card-my-rental-${r.id}`}>
+            <CardContent className="p-4 space-y-1">
+              <p className="font-semibold">{r.car.year} {r.car.make} {r.car.model}</p>
+              <p className="text-xs text-muted-foreground">{when(r.startsAt)} → {when(r.endsAt)} · {r.days} day{r.days === 1 ? "" : "s"} · {money(r.rentalTotal)}</p>
+              <p className="text-sm" data-testid={`text-rental-status-${r.id}`}>{RENTAL_STATUS_WORDS[r.status] ?? r.status}</p>
+              {r.status === "collected" && new Date(r.endsAt).getTime() < Date.now() && (
+                <p className="text-xs text-destructive" data-testid={`text-rental-overdue-${r.id}`}>This car was due back at {when(r.endsAt)}. Every hour late is charged, and the car may be stopped remotely. Bring it back now.</p>
+              )}
+              {settleLine && (
+                <p className="text-xs text-muted-foreground" data-testid={`text-rental-settlement-${r.id}`}>
+                  {settleLine}{r.damageNote ? ` · damage: ${r.damageNote}` : ""}
+                </p>
+              )}
+              {recovery && (
+                <div className="space-y-1 pt-1" data-testid={`rental-payment-recovery-${r.id}`}>
+                  <p className="text-xs text-destructive" data-testid={`text-rental-payment-error-${r.id}`}>{recovery}</p>
+                  {settleOwed && (
+                    <p className="text-xs text-muted-foreground" data-testid={`text-rental-confirm-owed-${r.id}`}>
+                      {settlementRecoveryConsentText(settleOwed)}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Link href={recoveryHref}>
+                      <Button variant="outline" size="sm" data-testid={`button-rental-update-card-${r.id}`}>Update card</Button>
+                    </Link>
+                    {canConfirmCard && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={confirmCard.isPending || !card}
+                        onClick={() => confirmCard.mutate(r)}
+                        data-testid={`button-rental-confirm-card-${r.id}`}
+                      >
+                        {confirmLabel}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {(r.status === "requested" || r.status === "confirmed") && (
+                <Button variant="outline" size="sm" disabled={cancel.isPending} onClick={() => cancel.mutate(r.id)} data-testid={`button-cancel-rental-${r.id}`}>Cancel (free)</Button>
+              )}
+            </CardContent>
+          </Card>
+        );
+      })}
     </div>
   );
 }

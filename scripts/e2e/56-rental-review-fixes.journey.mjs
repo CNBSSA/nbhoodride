@@ -87,6 +87,25 @@ async function stripeStub() {
       const data = [...intents.values()].filter((p) => p.customer === customer).sort((a, b) => b.created - a.created);
       return send(res, 200, { object: "list", data, has_more: false, url: "/v1/payment_intents" });
     }
+    // WO #11375 cure 2: list cards so chargedCardIdentity can fail closed.
+    if (req.method === "GET" && url.pathname === "/v1/payment_methods") {
+      const customer = url.searchParams.get("customer");
+      const ids = ["pm_e2e", "pm_e2e_rent", "pm_e2e_fleet", "pm_e2e_56", "pm_e2e_own", "pm_e2e_drv"];
+      return send(res, 200, {
+        object: "list",
+        data: ids.map((id) => ({
+          id, object: "payment_method", type: "card", customer,
+          card: { brand: "visa", last4: "4242", exp_month: 12, exp_year: 2030 },
+        })),
+        has_more: false,
+      });
+    }
+    if (req.method === "GET" && /^\/v1\/customers\//.test(url.pathname)) {
+      return send(res, 200, {
+        id: url.pathname.split("/").pop(), object: "customer",
+        invoice_settings: { default_payment_method: "pm_e2e" },
+      });
+    }
     const one = /^\/v1\/payment_intents\/([\w]+)(?:\/(capture|cancel))?$/.exec(url.pathname);
     if (one) {
       const pi = intents.get(one[1]);
@@ -338,6 +357,37 @@ export async function run({ db }) {
     check("the desk declines: the charge Stripe took without answering is refunded", off14.status === 200 && !!lost14 && stub.state.refunds.includes(lost14), `${off14.status} refunds ${JSON.stringify(stub.state.refunds)} lost ${lost14}`);
     const off15 = await rider.req("POST", `/api/rent/bookings/${b15}/cancel`, { reason: "Plans changed" });
     check("the renter cancels: the same, and the booking says refunded", off15.status === 200 && !!lost15 && stub.state.refunds.includes(lost15) && off15.json?.paymentStatus === "refunded", `${off15.status} ${off15.json?.paymentStatus} lost ${lost15}`);
+
+    section("WO #11375: a return charge whose answer was lost is not charged again on a new card the driver confirmed");
+    const car16 = await fleetCar(`PG56Q${tag.slice(-2)}`);
+    const d16 = await newDriver("swap");
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_56' WHERE id=$1", [d16.id]);
+    const { rows: [e16] } = await db.query(`INSERT INTO driver_car_assignments (car_id, driver_user_id, status, starts_at, weeks, ends_at, weekly_rent, collected_at, returned_at, damage_amount, damage_note, payment_consent)
+      VALUES ($1, $2, 'ended', NOW() - interval '8 days', 1, NOW() - interval '1 day', '168.00', NOW() - interval '8 days', NOW() - interval '1 hour', '100.00', 'Scraped bumper',
+        '{"kind":"driver_rent_request","weeklyRent":168,"weeks":1,"rentTotal":168,"fromEarnings":false,"cardLast4":"4242","cardBrand":"visa","paymentMethodId":"pm_e2e_56","acceptedAt":"2026-01-01T00:00:00.000Z"}'::jsonb) RETURNING id`, [car16, d16.id]);
+    const a16 = e16.id;
+    stub.state.mode = "lose";
+    await admin.req("POST", `/api/admin/rental/assignments/${a16}/charge-damage`);
+    stub.state.mode = "succeed";
+    const { rows: [after16] } = await db.query("SELECT payment_error, damage_intent_id FROM driver_car_assignments WHERE id=$1", [a16]);
+    check("Stripe took the $100 on the first card and the answer was lost; the desk is told the charge failed", stub.charged(a16, "rental_driver_return").length === 1 && !after16.damage_intent_id && /Return charge failed/.test(after16.payment_error ?? ""), JSON.stringify(after16));
+    // The driver does what the screen asks: chooses another card and confirms it.
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_drv' WHERE id=$1", [d16.id]);
+    // A new request must not hide the car that still owes, or take the confirmation meant for it.
+    const car17 = await fleetCar(`PG56R${tag.slice(-2)}`);
+    const again16 = await d16.s.req("POST", "/api/driver/fleet-car/request", { carId: car17, startsAt: inDays(3), weeks: 1, paymentConsent: { accepted: true, weeklyRent: 168, weeks: 1, rentTotal: 168, fromEarnings: false } });
+    const { rows: open16 } = await db.query("SELECT id FROM driver_car_assignments WHERE driver_user_id=$1 AND status IN ('requested','assigned','active')", [d16.id]);
+    check("while the return charge is owed, asking for another car is refused, naming the $100", again16.status === 409 && /still owe \$100\.00/.test(again16.json?.message ?? "") && open16.length === 0, `${again16.status} ${again16.json?.message}`);
+    const mine16 = await d16.s.req("GET", "/api/driver/fleet-car");
+    check("and the driver's screen still shows the car that owes, with the exact charge", mine16.json?.id === a16 && mine16.json?.returnCharge?.fromCard === 100, JSON.stringify(mine16.json?.returnCharge ?? mine16.json?.status));
+    const confirm16 = await d16.s.req("POST", "/api/driver/fleet-car/payment-consent", { paymentConsent: { accepted: true, damageAmount: 100, lateCharge: 0, owedTotal: 100, fromEarnings: 0, fromCard: 100 } });
+    check("the driver confirms the new card for the exact $100", confirm16.status === 200, `${confirm16.status} ${confirm16.json?.message}`);
+    const { rows: [c16] } = await db.query("SELECT payment_consent FROM driver_car_assignments WHERE id=$1", [a16]);
+    check("the confirmation is recorded on the assignment that owes, for the new card", c16.payment_consent?.kind === "driver_return" && c16.payment_consent?.paymentMethodId === "pm_e2e_drv", JSON.stringify(c16.payment_consent));
+    await admin.req("POST", `/api/admin/rental/assignments/${a16}/charge-damage`);
+    const { rows: [done16] } = await db.query("SELECT payment_error, damage_intent_id FROM driver_car_assignments WHERE id=$1", [a16]);
+    const took16 = stub.charged(a16, "rental_driver_return");
+    check("the retry finds the charge that went through and adopts it: $100 is taken once, never again on the new card", took16.length === 1 && done16.damage_intent_id === took16[0]?.pi.id && !done16.payment_error, `${took16.length} charges; ${JSON.stringify(done16)}`);
 
     section("RN5: a car owner with a pending driver application is paid on payday, once");
     const ownerId = `e2e-56-owner-${tag}`; const bothId = `e2e-56-both-${tag}`; userIds.push(ownerId, bothId);

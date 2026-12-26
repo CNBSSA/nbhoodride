@@ -14,7 +14,7 @@ import { featureFlags } from "../featureFlags";
 import { RentalError, createFleetCar, listAllCars, listAvailableCars, updateFleetCar } from "./cars";
 import {
   cancelRental, collectRental, confirmRental, declineRental, listAllBookings, listRenterBookings,
-  quoteFor, renterView, requestRental, returnRental, settleRental,
+  quoteFor, refreshRentalPaymentConsent, renterView, requestRental, returnRental, settleRental,
 } from "./bookings";
 import { runRentalSweep } from "./sweep";
 import { recordEngineCutOff, recordEngineRestored, runOverdueWatch } from "./overdue";
@@ -22,7 +22,7 @@ import { createOwnerCar, getOwnerPayout, listOwnerBookings, listOwnerCars, owner
 import { OWNER_TERMS_SENTENCE } from "@shared/rental";
 import {
   assignFleetCar, cancelFleetRequest, chargeDamage, chargeDueWeek, declineFleetRequest, extendFleetCar, handOverFleetCar,
-  listAssignments, listFleetCarsForDrivers, myFleetCar, requestFleetCar, runDriverRentSweep, setRentFromEarnings, takeBackFleetCar,
+  listAssignments, listFleetCarsForDrivers, myFleetCar, refreshDriverRentConsent, requestFleetCar, runDriverRentSweep, setRentFromEarnings, takeBackFleetCar,
 } from "./drivers";
 import { getRenter, listRentersToCheck, recordDrivingRecord, renterSelfView } from "./renters";
 import { DRIVER_RENT_SENTENCE, MAX_DRIVER_WEEKS, RENTER_RULES_SENTENCE, RENT_FROM_EARNINGS_SENTENCE } from "@shared/rental";
@@ -88,6 +88,11 @@ export function registerRentalRoutes(app: Express, deps: RentalDeps): void {
 
   app.post("/api/rent/bookings/:id/cancel", gate, isAuthenticated, async (req, res) => {
     try { res.json(renterView(await cancelRental(String(req.params.id), userIdOf(req), req.body?.reason))); } catch (err) { fail(res, err, "Could not cancel that rental"); }
+  });
+
+  // WO #11375 cure 2: fresh consent for a replacement card after decline / card change.
+  app.post("/api/rent/bookings/:id/payment-consent", gate, isAuthenticated, async (req, res) => {
+    try { res.json(renterView(await refreshRentalPaymentConsent(String(req.params.id), userIdOf(req), req.body ?? {}))); } catch (err) { fail(res, err, "Could not update payment consent"); }
   });
 
   // ── Private owners: My cars (phase 2) ──────────────────────────────────────
@@ -179,6 +184,10 @@ export function registerRentalRoutes(app: Express, deps: RentalDeps): void {
 
   app.post("/api/driver/fleet-car/cancel", gate, isAuthenticated, async (req, res) => {
     try { res.json(await cancelFleetRequest(userIdOf(req))); } catch (err) { fail(res, err, "Could not cancel"); }
+  });
+
+  app.post("/api/driver/fleet-car/payment-consent", gate, isAuthenticated, async (req, res) => {
+    try { res.json(await refreshDriverRentConsent(userIdOf(req), req.body ?? {})); } catch (err) { fail(res, err, "Could not update payment consent"); }
   });
 
   app.get("/api/admin/rental/assignments", gate, isAdminOrSessionAuth, async (_req, res) => {

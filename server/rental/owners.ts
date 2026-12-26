@@ -17,7 +17,7 @@ import { storage } from "../storage";
 import { opsAlert, formatOpsAlert } from "../telegramOps";
 import { riderBookingBlock } from "../rideWorkflowService";
 import { RentalError, carFields, updateCar } from "./cars";
-import { collectRental, confirmRental, declineRental, returnRental, settleRental } from "./bookings";
+import { collectRental, confirmRental, declineRental, ownerBookingView, returnRental, settleRental } from "./bookings";
 
 export const OWNER_EARNINGS_REASON = "rental_owner_earnings";
 const clean = (v: unknown, max = 80) => String(v ?? "").trim().slice(0, max);
@@ -82,7 +82,7 @@ export async function listOwnerBookings(ownerId: string) {
   for (const { b, c } of rows) {
     const renter = await storage.getUser(b.renterId);
     const [facts] = await db.select({ recordStatus: rentalRenters.recordStatus, recordCheckedAt: rentalRenters.recordCheckedAt }).from(rentalRenters).where(eq(rentalRenters.userId, b.renterId));
-    const { chargeIntentId, depositIntentId, beyondDepositIntentId, ...rest } = b;
+    const rest = ownerBookingView(b);
     // The owner is told whether PG Ride has cleared the renter's driving record, never what is on it.
     const drivingRecord = drivingRecordCurrent(facts, b.startsAt) ? "cleared" : facts?.recordStatus === "refused" ? "refused" : "being checked";
     out.push({ ...rest, drivingRecord, renter: { firstName: renter?.firstName ?? "Renter" }, car: { id: c.id, make: c.make, model: c.model, year: c.year, licensePlate: c.licensePlate } });
@@ -100,12 +100,14 @@ async function ownersBooking(ownerId: string, bookingId: string): Promise<Rental
 /** An owner acts on a rental of their own car, through the same code the desk uses. */
 export async function ownerAct(ownerId: string, bookingId: string, action: string, body: any) {
   await ownersBooking(ownerId, bookingId);
+  // What the desk's code answers is the whole booking; the owner is given it
+  // without payment ids, as in their list.
   switch (action) {
-    case "confirm": return confirmRental(bookingId);
-    case "decline": return declineRental(bookingId, body?.reason);
-    case "collect": return collectRental(bookingId, ownerId, body ?? {});
-    case "return": return returnRental(bookingId, ownerId, body ?? {});
-    case "settle": return settleRental(bookingId);
+    case "confirm": return ownerBookingView(await confirmRental(bookingId));
+    case "decline": return ownerBookingView(await declineRental(bookingId, body?.reason));
+    case "collect": return ownerBookingView(await collectRental(bookingId, ownerId, body ?? {}));
+    case "return": return ownerBookingView(await returnRental(bookingId, ownerId, body ?? {}));
+    case "settle": return ownerBookingView(await settleRental(bookingId));
     default: throw new RentalError("Unknown action.", 404);
   }
 }

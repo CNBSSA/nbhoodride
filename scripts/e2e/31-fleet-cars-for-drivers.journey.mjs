@@ -1,4 +1,4 @@
-import { Session, check, section, serverLog, FIXTURES, tinyPng } from "./harness.mjs";
+import { Session, check, section, serverLog, startServer, stopServer, FIXTURES, tinyPng, rentBookWithConsent, driverRentPaymentConsent, rentalStripeStub } from "./harness.mjs";
 
 /**
  * A driver with no car drives a PG Ride car (Car Rental Master Plan,
@@ -11,10 +11,13 @@ import { Session, check, section, serverLog, FIXTURES, tinyPng } from "./harness
  * dispatch; they may go online only while the rent is paid; the sweep
  * charges the next week; the car is taken back and stops being theirs.
  *
- * Stripe is a fake key here, so no charge can succeed: the journey proves
- * the refusals and stands in for the successful charge.
+ * WO #11375 cure 2: loopback Stripe stub lists the saved card; charges decline
+ * so hand-over refusals stay honest without weakening production for fake keys.
  */
-export async function run({ base, db, server }) {
+export async function run({ db }) {
+  const stub = await rentalStripeStub({ pmId: "pm_e2e_fleet", chargeMode: "decline" });
+  const server = await startServer({ STRIPE_API_BASE_FOR_TESTS: stub.url, RENTAL_ENABLED: "true", VITE_STRIPE_PUBLIC_KEY: "pk_test_e2e_fake" });
+  const base = server.base;
   const admin = new Session(base); await admin.login(FIXTURES.admin.email);
   const rider = new Session(base); await rider.login(FIXTURES.rider.email);
   const applicant = new Session(base); await applicant.csrf();
@@ -63,15 +66,23 @@ export async function run({ base, db, server }) {
     check("the public rental seed car, not offered to drivers, is not", !(offered.json?.cars ?? []).some((c) => c.id === "e2e-rental-car"));
     const tooLong = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 13 });
     check("more than 12 weeks is refused", tooLong.status === 400);
-    const asked = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1 });
+    const noPayConsent = await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1 });
+    check("asking without payment consent is refused", noPayConsent.status === 400 && /Confirm the weekly rent/.test(noPayConsent.json?.message ?? ""), JSON.stringify(noPayConsent.json));
+    const asked = await applicant.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(2), weeks: 2, weeklyRent: 1,
+      paymentConsent: driverRentPaymentConsent(260, 2, false),
+    });
     check("they ask for 2 weeks at the car's own rent; nothing is charged", asked.status === 200 && asked.json?.status === "requested" && asked.json?.weeklyRent === "260.00" && asked.json?.paymentStatus === "none", JSON.stringify(asked.json?.message ?? asked.json));
+    check("and the rent consent is recorded", asked.json?.paymentConsent?.weeklyRent === 260 && asked.json?.paymentConsent?.weeks === 2, JSON.stringify(asked.json?.paymentConsent));
     const aId = asked.json?.id;
-    check("a second request while one is open is refused", (await applicant.req("POST", "/api/driver/fleet-car/request", { carId, startsAt: inDays(30), weeks: 1 })).status === 409);
+    check("a second request while one is open is refused", (await applicant.req("POST", "/api/driver/fleet-car/request", {
+      carId, startsAt: inDays(30), weeks: 1, paymentConsent: driverRentPaymentConsent(260, 1, false),
+    })).status === 409);
     check("PG Ride is paged", await logShows(/A driver asks for a PG Ride car/));
 
     section("One car, one set of days, whichever door");
     const pubLicence = await upload(rider);
-    const clash = await rider.req("POST", "/api/rent/bookings", { carId, startsAt: inDays(5), endsAt: inDays(6), licenceNumber: "M123456789", licenceImageUrl: pubLicence });
+    const clash = await rentBookWithConsent(rider, { carId, startsAt: inDays(5), endsAt: inDays(6), licenceNumber: "M123456789", licenceImageUrl: pubLicence });
     check("a public renter may still ask for those days while the driver's is only a request", clash.status === 200, JSON.stringify(clash.json?.message ?? clash.status));
     check("the desk assigns the car to the driver", (await admin.req("POST", `/api/admin/rental/assignments/${aId}/assign`)).status === 200);
     const blocked = await admin.req("POST", `/api/admin/rental/bookings/${clash.json?.id}/confirm`);
@@ -120,8 +131,12 @@ export async function run({ base, db, server }) {
     check("running the sweep again does not make a second row for the same week", again.status === 200 && stillTwo.n === 2, JSON.stringify({ n: stillTwo.n, s: again.json }));
     // A charge whose answer was lost stays "charging"; after ten minutes it
     // is taken up again, and Stripe is asked first whether it went through.
-    await db.query("UPDATE driver_rent_charges SET status='charging', updated_at = NOW() - interval '11 minutes' WHERE assignment_id=$1 AND status='failed'", [aId]);
+    // With the rental Stripe stub (WO #11375), flip intents-list outage so
+    // findRentalCharge cannot ask — same as the old unreachable fake key.
+    await db.query("UPDATE driver_rent_charges SET status='charging', error='No answer from Stripe (specimen).', updated_at = NOW() - interval '11 minutes' WHERE assignment_id=$1 AND status='failed'", [aId]);
+    stub.state.intentsListOutage = true;
     const stuck = await admin.req("POST", `/api/admin/rental/assignments/${aId}/charge-rent`);
+    stub.state.intentsListOutage = false;
     check("a week stuck charging is taken up again, and when Stripe cannot be asked nothing is charged", stuck.status === 200 && /Could not check with Stripe whether this week was already charged/.test(stuck.json?.paymentError ?? ""), JSON.stringify(stuck.json?.paymentError));
     // In flight means charging just now with no answer recorded yet.
     await db.query("UPDATE driver_rent_charges SET status='charging', error=NULL, updated_at = NOW() WHERE assignment_id=$1 AND status='charging'", [aId]);
@@ -161,6 +176,8 @@ export async function run({ base, db, server }) {
     // The rental journey (30) proves the whole surface answers 404 with the switch off; these share its gate.
     check("a rider is not an admin here either", (await rider.req("GET", "/api/admin/rental/assignments")).status === 403);
   } finally {
+    await stopServer(server);
+    await stub.close();
     await db.query("DELETE FROM driver_rent_charges WHERE assignment_id IN (SELECT id FROM driver_car_assignments WHERE car_id = ANY($1::varchar[]))", [carIds]).catch(() => {});
     await db.query("DELETE FROM driver_car_assignments WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});
     await db.query("DELETE FROM rental_bookings WHERE car_id = ANY($1::varchar[])", [carIds]).catch(() => {});

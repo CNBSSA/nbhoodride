@@ -1727,6 +1727,11 @@ CREATE TABLE IF NOT EXISTS fleet_earnings (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_fleet_earnings_ride_kind ON fleet_earnings(ride_id, kind);
 CREATE INDEX IF NOT EXISTS idx_fleet_earnings_org ON fleet_earnings(organization_id);
+
+-- ── WO #11375: recorded rental payment consent (amounts + masked last4 only) ──
+ALTER TABLE rental_bookings ADD COLUMN IF NOT EXISTS payment_consent JSONB;
+ALTER TABLE rental_bookings ADD COLUMN IF NOT EXISTS collection_consent JSONB;
+ALTER TABLE driver_car_assignments ADD COLUMN IF NOT EXISTS payment_consent JSONB;
 `;
 
 async function migrate() {
