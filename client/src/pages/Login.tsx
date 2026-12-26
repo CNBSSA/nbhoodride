@@ -5,7 +5,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
 import { useLocation, Link } from 'wouter';
-import { queryClient, getCsrfToken } from '@/lib/queryClient';
+import { queryClient } from '@/lib/queryClient';
+import { postEmailLogin } from '@/lib/pageCsrfRequests';
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -22,12 +23,7 @@ export default function Login() {
     setIsLoading(true);
 
     try {
-      const response = await fetch('/api/auth/email-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() ?? '' },
-        body: JSON.stringify({ email, password }),
-        credentials: 'include',
-      });
+      const response = await postEmailLogin(email, password);
 
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
