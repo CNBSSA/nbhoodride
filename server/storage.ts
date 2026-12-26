@@ -5083,7 +5083,12 @@ export class DatabaseStorage implements IStorage {
     const updatedRides = await db
       .update(rides)
       .set({ driverId, updatedAt: new Date() })
-      .where(and(eq(rides.groupId, groupId), isNull(rides.driverId)))
+      // Only a seat still waiting for a driver (Work #11539): a rider who
+      // cancelled keeps the group id and has no driver, and so did any ride
+      // that is over. Without this the driver was put on a ride that no
+      // longer stands and its rider was told "a driver claimed your ride".
+      // The same condition claimScheduledRide puts on a single ride.
+      .where(and(eq(rides.groupId, groupId), isNull(rides.driverId), eq(rides.status, "pending")))
       .returning();
     return { group, rides: updatedRides };
   }
@@ -5093,25 +5098,36 @@ export class DatabaseStorage implements IStorage {
     groupId: string,
     driverId: string,
   ): Promise<{ group: RideGroup; rides: Ride[] } | null> {
-    const [group] = await db
-      .update(rideGroups)
-      .set({ driverId, status: "active" })
-      .where(
-        and(
-          eq(rideGroups.id, groupId),
-          eq(rideGroups.groupType, "shared_schedule"),
-          isNull(rideGroups.driverId),
-        ),
-      )
-      .returning();
-    if (!group) return null;
+    // One transaction: a group with no seat left standing is not claimed at
+    // all (the group claim is rolled back), so a driver is never left holding
+    // a group of cancelled rides.
+    return db.transaction(async (tx) => {
+      const [group] = await tx
+        .update(rideGroups)
+        .set({ driverId, status: "active" })
+        .where(
+          and(
+            eq(rideGroups.id, groupId),
+            eq(rideGroups.groupType, "shared_schedule"),
+            isNull(rideGroups.driverId),
+          ),
+        )
+        .returning();
+      if (!group) return null;
 
-    const updatedRides = await db
-      .update(rides)
-      .set({ driverId, updatedAt: new Date() })
-      .where(and(eq(rides.groupId, groupId), isNull(rides.driverId)))
-      .returning();
-    return { group, rides: updatedRides };
+      const updatedRides = await tx
+        .update(rides)
+        .set({ driverId, updatedAt: new Date() })
+        // Only a seat still waiting for a driver (Work #11539): a rider who
+        // cancelled keeps the group id and has no driver, and so did any ride
+        // that is over. Without this the driver was put on a ride that no
+        // longer stands and its rider was told "a driver claimed your ride".
+        // The same condition claimScheduledRide puts on a single ride.
+        .where(and(eq(rides.groupId, groupId), isNull(rides.driverId), eq(rides.status, "pending")))
+        .returning();
+      if (updatedRides.length === 0) throw new Error("This ride is no longer available.");
+      return { group, rides: updatedRides };
+    });
   }
 
   /**
