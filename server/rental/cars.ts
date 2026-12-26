@@ -61,7 +61,7 @@ async function verifiedPhotoList(raw: unknown, ownerUserId: string, what: string
 }
 
 /** The fields an admin may set on a fleet car, validated. Photos are checked against the acting admin's uploads. */
-export async function carFields(body: any, actorId: string, existing?: RentalCar, opts: { allowDriverRent?: boolean } = { allowDriverRent: true }): Promise<Partial<typeof rentalCars.$inferInsert>> {
+export async function carFields(body: any, actorId: string, existing?: RentalCar, opts: { allowDriverRent?: boolean; ownerKind?: string | null; mayExempt?: boolean } = { allowDriverRent: true }): Promise<Partial<typeof rentalCars.$inferInsert>> {
   const out: Partial<typeof rentalCars.$inferInsert> = {};
   const has = (k: string) => body && Object.prototype.hasOwnProperty.call(body, k);
   for (const k of ["make", "model", "color"] as const) {
@@ -69,7 +69,18 @@ export async function carFields(body: any, actorId: string, existing?: RentalCar
   }
   if (has("licensePlate")) { const v = clean(body.licensePlate, 12).toUpperCase(); if (!/^[A-Z0-9\- ]{2,10}$/.test(v)) throw new RentalError("Licence plate must be 2 to 10 letters or digits."); out.licensePlate = v; }
   if (has("vin")) out.vin = clean(body.vin, 17).toUpperCase() || null;
-  if (has("year")) { const v = intOr(body.year, null); const max = new Date().getUTCFullYear() + 1; if (!Number.isInteger(v) || (v as number) < 1990 || (v as number) > max) throw new RentalError(`Model year must be between 1990 and ${max}.`); out.year = v as number; }
+  // Private rentals may be older than 12 years when a valid inspection is on
+  // file (WO #11346); the 1990 floor must not back-door-block them. Fleet and
+  // unknown kinds keep the 1990 input floor; fleet age is still enforced by
+  // qualificationProblems. Impermissible future years refuse either way.
+  if (has("year")) {
+    const v = intOr(body.year, null);
+    const max = new Date().getUTCFullYear() + 1;
+    const kind = existing?.ownerKind ?? opts.ownerKind ?? null;
+    const yearMin = kind === "private" ? 1900 : 1990;
+    if (!Number.isInteger(v) || (v as number) < yearMin || (v as number) > max) throw new RentalError(`Model year must be between ${yearMin} and ${max}.`);
+    out.year = v as number;
+  }
   if (has("seats")) { const v = intOr(body.seats, null); if (!Number.isInteger(v) || (v as number) < 2 || (v as number) > 15) throw new RentalError("Seats must be a whole number."); out.seats = v as number; }
   if (has("vehicleType")) { const v = clean(body.vehicleType, 20); if (!(VEHICLE_TYPES as readonly string[]).includes(v)) throw new RentalError("Unknown vehicle class."); out.vehicleType = v; }
   if (has("milesPerDay")) { const v = intOr(body.milesPerDay, 0); if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 2000) throw new RentalError("Miles per day must be a whole number, 0 for unlimited."); out.milesPerDay = v as number; }
@@ -109,6 +120,20 @@ export async function carFields(body: any, actorId: string, existing?: RentalCar
   for (const k of ["inspectionExpires", "registrationExpires", "insuranceExpires"] as const) {
     if (has(k)) { const v = dateOr(body[k]); if (v === "bad") throw new RentalError("Expiry dates must be dates."); out[k] = v; }
   }
+  // The inspection exemption is a grant on a named company car (Chairman,
+  // 2026-12-20): only an admin, only on a fleet car, a plain true or false.
+  // Who granted it and when is kept; taking it away clears both.
+  if (has("inspectionExempt")) {
+    const kind = existing?.ownerKind ?? opts.ownerKind ?? null;
+    if (opts.mayExempt !== true || kind !== "fleet") throw new RentalError("Only PG Ride can exempt one of its own cars from the inspection requirement.", 403);
+    if (typeof body.inspectionExempt !== "boolean") throw new RentalError("The inspection exemption is either on or off.");
+    const was = existing?.inspectionExempt === true;
+    if (body.inspectionExempt !== was) {
+      out.inspectionExempt = body.inspectionExempt;
+      out.inspectionExemptBy = body.inspectionExempt ? actorId : null;
+      out.inspectionExemptAt = body.inspectionExempt ? new Date() : null;
+    }
+  }
   if (has("photos")) {
     // Photos already on the car stay allowed whoever uploaded them; a new
     // photo must be the acting admin's own upload.
@@ -130,7 +155,7 @@ export async function createFleetCar(body: any, actorId: string): Promise<Rental
   const required = ["make", "model", "year", "color", "licensePlate", "dailyPrice"];
   const missing = required.filter((k) => body?.[k] === undefined || body?.[k] === null || body?.[k] === "");
   if (missing.length) throw new RentalError(`Missing: ${missing.join(", ")}.`);
-  const fields = await carFields(body, actorId);
+  const fields = await carFields(body, actorId, undefined, { ownerKind: "fleet", mayExempt: true });
   const [car] = await db.insert(rentalCars).values({
     ownerKind: "fleet", ownerUserId: null, status: "hidden", hiddenReason: "Not listed yet.",
     createdBy: actorId, ...(fields as any),
@@ -187,7 +212,7 @@ export async function updateCar(carId: string, body: any, actorId: string, opts:
   const [car] = await db.select().from(rentalCars).where(eq(rentalCars.id, carId));
   if (!car) throw new RentalError("Car not found.", 404);
   if (opts.ownerId && (car.ownerKind !== "private" || car.ownerUserId !== opts.ownerId)) throw new RentalError("Car not found.", 404);
-  const fields = await carFields(body, actorId, car, { allowDriverRent: !opts.ownerId && car.ownerKind === "fleet" });
+  const fields = await carFields(body, actorId, car, { allowDriverRent: !opts.ownerId && car.ownerKind === "fleet", mayExempt: !opts.ownerId });
   if (opts.ownerId) {
     const changed = REVIEWED_FIELDS.some((k) => k in fields && String((fields as any)[k] ?? "") !== String((car as any)[k] ?? ""));
     if (changed) {
@@ -275,11 +300,17 @@ export async function getListedCar(carId: string, now: Date = new Date()): Promi
  * listed car's photos are for every signed-in renter; a booking's licence
  * and handover photos are for its renter (admins see everything already).
  */
-export async function rentalPhotoVisibleTo(userId: string, objectId: string): Promise<boolean> {
+/** A listed car's marketing photos — visible without signing in (WO #11107). */
+export async function isListedRentalCarPhoto(objectId: string): Promise<boolean> {
   const path = `/api/objects/db-upload/${objectId}`;
   const [car] = await db.select({ id: rentalCars.id }).from(rentalCars)
     .where(and(eq(rentalCars.status, "listed"), sql`${rentalCars.photos} @> ${JSON.stringify([path])}::jsonb`)).limit(1);
-  if (car) return true;
+  return !!car;
+}
+
+export async function rentalPhotoVisibleTo(userId: string, objectId: string): Promise<boolean> {
+  if (await isListedRentalCarPhoto(objectId)) return true;
+  const path = `/api/objects/db-upload/${objectId}`;
   const [booking] = await db.select({ id: rentalBookings.id }).from(rentalBookings)
     .where(and(eq(rentalBookings.renterId, userId), sql`(${rentalBookings.licenceImageUrl} = ${path} OR COALESCE(${rentalBookings.collectPhotos}, '[]'::jsonb) @> ${JSON.stringify([path])}::jsonb OR COALESCE(${rentalBookings.returnPhotos}, '[]'::jsonb) @> ${JSON.stringify([path])}::jsonb)`)).limit(1);
   if (booking) return true;

@@ -814,7 +814,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error: any) {
       console.error("Setup error:", error);
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       res.status(500).json({ message: "Setup failed" });
     }
@@ -869,7 +869,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // Required: the phone is how a driver reaches the rider at pickup,
         // how SOS contacts are notified, and how a forgotten password is
         // recovered by text. An account without one is unreachable.
-        phone: z.string({ required_error: "Phone number is required" }).trim().min(1, "Phone number is required"),
+        phone: z.string({ error: (issue) => (issue.input === undefined ? "Phone number is required" : undefined) }).trim().min(1, "Phone number is required"),
         termsAccepted: z.boolean().refine(v => v === true, {
           message: "You must accept the Terms of Service to register",
         }),
@@ -1011,8 +1011,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Signup error:", error);
       const attemptedEmail = typeof req.body?.email === "string" ? req.body.email : ip;
       if (error instanceof z.ZodError) {
-        riderAlert("signup_failed", attemptedEmail, [["Email", attemptedEmail], ["Reason", error.errors[0].message]]);
-        return res.status(400).json({ message: error.errors[0].message });
+        riderAlert("signup_failed", attemptedEmail, [["Email", attemptedEmail], ["Reason", error.issues[0].message]]);
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.log(`[AUDIT] signup_error ip=${ip} error=${String(error)}`);
       riderAlert("signup_failed", attemptedEmail, [["Email", attemptedEmail], ["Reason", `server error: ${String((error as any)?.message ?? error).slice(0, 160)}`]]);
@@ -1055,7 +1055,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.error("Profile update error:", error);
       res.status(500).json({ message: "Failed to update profile" });
@@ -1155,7 +1155,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Login error:", error);
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.log(`[AUDIT] login_error ip=${ip} error=${String(error)}`);
       res.status(500).json({ message: "Login failed" });
@@ -1204,7 +1204,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Forgot password error:", error);
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       res.status(500).json({ message: "Password reset request failed" });
     }
@@ -1251,7 +1251,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       res.json(generic);
     } catch (error) {
-      if (error instanceof z.ZodError) return res.status(400).json({ message: error.errors[0].message });
+      if (error instanceof z.ZodError) return res.status(400).json({ message: error.issues[0].message });
       console.error("forgot-password-sms error:", error);
       res.status(500).json({ message: "Password reset request failed" });
     }
@@ -1287,7 +1287,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.log(`[AUDIT] password_reset_sms userId=${user.id} email=${user.email}`);
       res.json({ message: "Password reset successful" });
     } catch (error) {
-      if (error instanceof z.ZodError) return res.status(400).json({ message: error.errors[0].message });
+      if (error instanceof z.ZodError) return res.status(400).json({ message: error.issues[0].message });
       console.error("reset-password-sms error:", error);
       res.status(500).json({ message: "Password reset failed" });
     }
@@ -1329,7 +1329,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Reset password error:", error);
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       res.status(500).json({ message: "Password reset failed" });
     }
@@ -1594,21 +1594,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Serve DB-stored objects: the uploader (owner) and admins (document
   // reviewers) only.
-  app.get('/api/objects/db-upload/:id', isAuthenticated, async (req: any, res) => {
+  app.get('/api/objects/db-upload/:id', async (req: any, res) => {
     try {
+      const objectId = String(req.params.id);
       const userId = req.session?.userId || req.session?.testUserId || req.user?.claims?.sub;
-      const obj = await storage.getStoredObject(String(req.params.id));
+      const obj = await storage.getStoredObject(objectId);
       if (!obj) return res.status(404).json({ message: "Not found" });
-      const user = await storage.getUser(userId);
+      const user = userId ? await storage.getUser(userId) : undefined;
+      const publicListedPhoto = featureFlags.rentalEnabled
+        ? await import("./rental/cars").then((m) => m.isListedRentalCarPhoto(objectId)).catch(() => false)
+        : false;
+      if (!publicListedPhoto && !userId) {
+        return res.status(401).json({ message: "Unauthorized" });
+      }
       if (obj.ownerUserId !== userId && !user?.isAdmin && !user?.isSuperAdmin) {
         // A proof-of-delivery photo belongs to the organization that booked
         // the job: its members may see it (2026-09-17).
         const { userMaySeeProofPhoto } = await import("./commercial/badges");
         // A listed rental car's photos are for every signed-in renter, and a
         // rental's licence and handover photos are for its renter.
-        const mayRental = featureFlags.rentalEnabled
+        const mayRental = publicListedPhoto || (featureFlags.rentalEnabled
           ? await import("./rental/cars").then((m) => m.rentalPhotoVisibleTo(userId, obj.id)).catch(() => false)
-          : false;
+          : false);
         // A fleet car's photos and papers are for the fleet's own desk.
         const mayFleet = !mayRental && featureFlags.fleetEnabled
           ? await import("./fleet/cars").then((m) => m.fleetPhotoVisibleTo(userId, obj.id)).catch(() => false)
@@ -1739,12 +1746,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
           ["Name", `${applicant?.firstName ?? ""} ${applicant?.lastName ?? ""}`.trim() || String(applicantId ?? "unknown")],
           ["Email", applicant?.email],
           ["Phone", applicant?.phone],
-          ["Why", error instanceof z.ZodError ? `the form was refused: ${error.errors[0]?.message ?? "invalid"}` : errMsg.slice(0, 200)],
+          ["Why", error instanceof z.ZodError ? `the form was refused: ${error.issues[0]?.message ?? "invalid"}` : errMsg.slice(0, 200)],
           ["Fix", "They were told it did not go through; nothing is waiting in Drivers. Ask them to apply again."],
         ]));
       }).catch(() => {});
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       // Surface the actual error message so the client toast can show it,
       // making deploy-state vs validation issues distinguishable.
@@ -4750,7 +4757,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Error creating ride:", error);
       riderAlert("server_error", "POST /api/rides", [["Route", "POST /api/rides"], ["Error", String((error as any)?.message ?? error).slice(0, 200)]]);
       if (error instanceof z.ZodError) {
-        console.error("Zod validation errors:", JSON.stringify(error.errors, null, 2));
+        console.error("Zod validation errors:", JSON.stringify(error.issues, null, 2));
       }
       res.status(400).json({ message: "Failed to create ride" });
     }
@@ -7561,7 +7568,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error: any) {
       console.error("Error creating admin:", error);
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       res.status(500).json({ message: "Failed to create admin account" });
     }
@@ -7636,7 +7643,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(user);
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.error("Error rejecting signup:", error);
       res.status(500).json({ message: "Failed to reject signup" });
@@ -8120,7 +8127,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(circuit);
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.error("Error creating circuit:", error);
       res.status(500).json({ message: "Failed to create circuit" });
@@ -8138,7 +8145,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(circuit);
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.errors[0].message });
+        return res.status(400).json({ message: error.issues[0].message });
       }
       console.error("Error updating circuit:", error);
       res.status(500).json({ message: "Failed to update circuit" });
@@ -9342,7 +9349,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
       const parsed = profitSchema.safeParse(req.body);
       if (!parsed.success) {
-        return res.status(400).json({ message: parsed.error.errors[0].message });
+        return res.status(400).json({ message: parsed.error.issues[0].message });
       }
       const data = { ...parsed.data, declaredBy: adminId };
       const declaration = await storage.createProfitDeclaration(data);
@@ -10970,7 +10977,7 @@ FORMATTING: Your replies render as plain text in a small phone chat window — m
       res.json({ success: true });
     } catch (error) {
       if (error instanceof z.ZodError) {
-        res.status(400).json({ message: error.errors[0]?.message });
+        res.status(400).json({ message: error.issues[0]?.message });
         return;
       }
       res.status(400).json({ message: error instanceof Error ? error.message : "Failed to log disengagement" });

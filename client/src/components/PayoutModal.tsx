@@ -20,8 +20,9 @@ const payoutSchema = z.object({
   amount: z.string().refine((v) => !isNaN(parseFloat(v)) && parseFloat(v) >= 5, {
     message: "Minimum payout amount is $5.00",
   }),
+  // zod 4 has no `required_error`: the same words, only when nothing was chosen.
   payoutMethod: z.enum(["zelle", "cashapp", "paypal", "check"], {
-    required_error: "Please select a payout method",
+    error: (issue) => (issue.input === undefined ? "Please select a payout method" : undefined),
   }),
   payoutDetails: z.string().min(3, "Please enter your payout details"),
 });

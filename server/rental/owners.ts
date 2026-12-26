@@ -43,7 +43,7 @@ export async function createOwnerCar(ownerId: string, body: any) {
   const required = ["make", "model", "year", "color", "licensePlate", "dailyPrice"];
   const missing = required.filter((k) => body?.[k] === undefined || body?.[k] === null || body?.[k] === "");
   if (missing.length) throw new RentalError(`Missing: ${missing.join(", ")}.`);
-  const fields = await carFields(body, ownerId, undefined, { allowDriverRent: false });
+  const fields = await carFields(body, ownerId, undefined, { allowDriverRent: false, ownerKind: "private" });
   const [car] = await db.insert(rentalCars).values({
     ...(fields as any), ownerKind: "private", ownerUserId: ownerId, reviewStatus: "pending", status: "hidden",
     hiddenReason: "Waiting for PG Ride to check the papers.", createdBy: ownerId, weeklyDriverRent: null,

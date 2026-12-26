@@ -1616,6 +1616,11 @@ ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS engine_cut_off_at TIMESTAMP;
 ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS engine_cut_off_by VARCHAR;
 ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS engine_restored_at TIMESTAMP;
 ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS engine_restored_by VARCHAR;
+
+-- ── Car rental: per-car inspection exemption for company cars (WO #11346, Chairman 2026-12-20) ──
+ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS inspection_exempt BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS inspection_exempt_by VARCHAR;
+ALTER TABLE rental_cars ADD COLUMN IF NOT EXISTS inspection_exempt_at TIMESTAMP;
 ALTER TABLE rental_bookings ADD COLUMN IF NOT EXISTS overdue_paged_at TIMESTAMP;
 ALTER TABLE driver_car_assignments ADD COLUMN IF NOT EXISTS overdue_paged_at TIMESTAMP;
 
