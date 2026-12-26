@@ -3,11 +3,42 @@ import { usePushNotifications } from "@/hooks/usePushNotifications";
 import { Button } from "@/components/ui/button";
 import { Bell, BellOff, X } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
+import { useLocation } from "wouter";
 
 const DISMISS_KEY = "pgride:pushPromptDismissed";
+const PHONE_QUERY = "(max-width: 767px)";
 
-export default function PushNotificationPrompt() {
+/** Phone-width layout, known on the first render so the prompt never flashes in the wrong place. */
+function usePhoneLayout(): boolean {
+  const [phone, setPhone] = useState(() => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(PHONE_QUERY).matches);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mql = window.matchMedia(PHONE_QUERY);
+    const onChange = () => setPhone(mql.matches);
+    onChange();
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+  return phone;
+}
+
+/** Screens that place the prompt themselves, in the page, on a phone (Work #11540). */
+const placesPromptInPage = (path: string) => path === "/rent" || path.startsWith("/rent/");
+
+/**
+ * "Stay in the loop". Mounted once at the App root as a floating card.
+ *
+ * Work #11540: floating above the bottom of a phone screen, it sat on top of
+ * a car's own buttons on the rental page (List, Take off the list, Rent this
+ * car) until it was dismissed. On a phone the rental page now shows the same
+ * prompt in the page, under its tabs (`inline`), where it pushes the cards
+ * down instead of covering them, and the floating one stands aside there.
+ * Desktop, and every other screen, are unchanged.
+ */
+export default function PushNotificationPrompt({ inline = false }: { inline?: boolean } = {}) {
   const { user } = useAuth();
+  const [location] = useLocation();
+  const phone = usePhoneLayout();
   const { permission, isSubscribed, isSupported, isLoading, subscribe } = usePushNotifications();
   const [dismissed, setDismissed] = useState(false);
 
@@ -35,6 +66,10 @@ export default function PushNotificationPrompt() {
   };
 
   if (!shouldShow) return null;
+  // Exactly one of the two is ever on screen: in the page on a phone where
+  // the page places it, floating everywhere else.
+  const inPage = phone && placesPromptInPage(location);
+  if (inline !== inPage) return null;
 
   return (
     <div
@@ -50,8 +85,9 @@ export default function PushNotificationPrompt() {
       // occupies) landed on this banner's Enable button instead, so
       // submission silently never fired. Same bug class as PR #87 (a
       // different fixed z-50 layer stealing taps from BottomNavigation).
-      className="fixed bottom-20 left-4 right-4 z-30 max-w-sm mx-auto"
+      className={inline ? "px-4 pt-3" : "fixed bottom-20 left-4 right-4 z-30 max-w-sm mx-auto"}
       data-testid="push-notification-prompt"
+      data-placement={inline ? "in-page" : "floating"}
     >
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-xl p-4 flex items-start gap-3">
         <div className="mt-0.5 h-9 w-9 shrink-0 rounded-full bg-primary/10 flex items-center justify-center">

@@ -13,6 +13,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ObjectUploader } from "@/components/ObjectUploader";
 import { MyCars } from "@/components/rental/MyCars";
+import PushNotificationPrompt from "@/components/PushNotificationPrompt";
 import { RentalCarPhotoGallery } from "@/components/rental/RentalCarPhotoGallery";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -87,6 +88,8 @@ export default function RentPage() {
         <Button variant={tab === "mine" ? "default" : "outline"} size="sm" onClick={() => setTab("mine")} data-testid="button-rent-tab-mine">My rentals</Button>
         <Button variant={tab === "cars" ? "default" : "outline"} size="sm" onClick={() => setTab("cars")} data-testid="button-rent-tab-cars">My cars</Button>
       </div>
+      {/* Work #11540: on a phone the notification prompt sits here, in the page, so it never covers a car's buttons. */}
+      <PushNotificationPrompt inline />
       {tab === "find" && <FindCars from={from} to={to} setFrom={setFrom} setTo={setTo} signedIn={isAuthenticated} onBooked={() => setTab("mine")} />}
       {tab === "mine" && (isAuthenticated ? <MyRentals /> : <RentSignInPrompt action="rent" />)}
       {tab === "cars" && (isAuthenticated ? <MyCars /> : <RentSignInPrompt action="list" />)}
