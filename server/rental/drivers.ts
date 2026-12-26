@@ -717,10 +717,13 @@ export async function chargeDamage(a: DriverCarAssignment): Promise<DriverCarAss
     const card = await driverCardForConsentedCharge(a);
     // A retry after a recorded decline is a new attempt (a new key), asked of
     // Stripe first; a lost answer is repeated under its own key (code review 2026-10-06).
-    // Asked of Stripe whenever an earlier try may have reached it (a later
-    // attempt, or one that left an error behind): what went through is
-    // adopted, what is still in flight is waited for.
-    if (a.returnAttempt > 1 || a.paymentError) {
+    // Stripe is asked before EVERY return charge: what went through is
+    // adopted, what is still in flight is waited for. It used to be asked
+    // only on a later attempt or when an error was left behind, and the
+    // driver's "Confirm card" clears that error: a charge Stripe took without
+    // answering was then taken a second time on the newly confirmed card,
+    // whose key differs (Work #11375 money read, journey 56).
+    {
       const found = await stripeService.findRentalCharge(card.customerId, a.id, "driver_return");
       if (found?.status === "succeeded") {
         const [u] = await db.update(driverCarAssignments).set({ damageIntentId: found.id, paymentError: null }).where(eq(driverCarAssignments.id, a.id)).returning();

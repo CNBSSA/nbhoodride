@@ -358,6 +358,28 @@ export async function run({ db }) {
     const off15 = await rider.req("POST", `/api/rent/bookings/${b15}/cancel`, { reason: "Plans changed" });
     check("the renter cancels: the same, and the booking says refunded", off15.status === 200 && !!lost15 && stub.state.refunds.includes(lost15) && off15.json?.paymentStatus === "refunded", `${off15.status} ${off15.json?.paymentStatus} lost ${lost15}`);
 
+    section("WO #11375: a return charge whose answer was lost is not charged again on a new card the driver confirmed");
+    const car16 = await fleetCar(`PG56Q${tag.slice(-2)}`);
+    const d16 = await newDriver("swap");
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_56' WHERE id=$1", [d16.id]);
+    const { rows: [e16] } = await db.query(`INSERT INTO driver_car_assignments (car_id, driver_user_id, status, starts_at, weeks, ends_at, weekly_rent, collected_at, returned_at, damage_amount, damage_note, payment_consent)
+      VALUES ($1, $2, 'ended', NOW() - interval '8 days', 1, NOW() - interval '1 day', '168.00', NOW() - interval '8 days', NOW() - interval '1 hour', '100.00', 'Scraped bumper',
+        '{"kind":"driver_rent_request","weeklyRent":168,"weeks":1,"rentTotal":168,"fromEarnings":false,"cardLast4":"4242","cardBrand":"visa","paymentMethodId":"pm_e2e_56","acceptedAt":"2026-01-01T00:00:00.000Z"}'::jsonb) RETURNING id`, [car16, d16.id]);
+    const a16 = e16.id;
+    stub.state.mode = "lose";
+    await admin.req("POST", `/api/admin/rental/assignments/${a16}/charge-damage`);
+    stub.state.mode = "succeed";
+    const { rows: [after16] } = await db.query("SELECT payment_error, damage_intent_id FROM driver_car_assignments WHERE id=$1", [a16]);
+    check("Stripe took the $100 on the first card and the answer was lost; the desk is told the charge failed", stub.charged(a16, "rental_driver_return").length === 1 && !after16.damage_intent_id && /Return charge failed/.test(after16.payment_error ?? ""), JSON.stringify(after16));
+    // The driver does what the screen asks: chooses another card and confirms it.
+    await db.query("UPDATE users SET stripe_payment_method_id='pm_e2e_drv' WHERE id=$1", [d16.id]);
+    const confirm16 = await d16.s.req("POST", "/api/driver/fleet-car/payment-consent", { paymentConsent: { accepted: true, damageAmount: 100, lateCharge: 0, owedTotal: 100, fromEarnings: 0, fromCard: 100 } });
+    check("the driver confirms the new card for the exact $100", confirm16.status === 200, `${confirm16.status} ${confirm16.json?.message}`);
+    await admin.req("POST", `/api/admin/rental/assignments/${a16}/charge-damage`);
+    const { rows: [done16] } = await db.query("SELECT payment_error, damage_intent_id FROM driver_car_assignments WHERE id=$1", [a16]);
+    const took16 = stub.charged(a16, "rental_driver_return");
+    check("the retry finds the charge that went through and adopts it: $100 is taken once, never again on the new card", took16.length === 1 && done16.damage_intent_id === took16[0]?.pi.id && !done16.payment_error, `${took16.length} charges; ${JSON.stringify(done16)}`);
+
     section("RN5: a car owner with a pending driver application is paid on payday, once");
     const ownerId = `e2e-56-owner-${tag}`; const bothId = `e2e-56-both-${tag}`; userIds.push(ownerId, bothId);
     for (const [id, bal] of [[ownerId, "90.00"], [bothId, "120.00"]]) {
